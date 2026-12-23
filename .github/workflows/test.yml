@@ -1,0 +1,34 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.11", "3.13"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Unit tests
+        run: python3 -m unittest discover tests
+      - name: Set up a new project in both languages
+        run: |
+          for lang in en zh; do
+            project="$RUNNER_TEMP/$lang"
+            git init -q "$project"
+            cd "$project"
+            git -c user.name=ci -c user.email=ci@example.com commit -q --allow-empty -m init
+            python3 "$GITHUB_WORKSPACE/scripts/kit.py" init --preset solo --lang "$lang"
+            python3 "$GITHUB_WORKSPACE/scripts/kit.py" check
+          done
