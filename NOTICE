@@ -1,0 +1,9 @@
+Required Notice: Copyright 2026 andychenggg (https://github.com/andychenggg/multi-agent-coordination-kit)
+
+multi-agent-coordination-kit is licensed under the PolyForm Noncommercial
+License 1.0.0 (https://polyformproject.org/licenses/noncommercial/1.0.0).
+Commercial use is permitted after notifying the author, see
+https://github.com/andychenggg/multi-agent-coordination-kit/blob/main/COMMERCIAL.md
+
+This covers the kit's own files, including the copies in `.coordination/`. It does
+not cover the code, documents or other work of the project that uses the kit.

@@ -1,0 +1,59 @@
+# config.toml
+
+[中文](config.zh-CN.md)
+
+`.coordination/config.toml` belongs to the project. `kit.py upgrade` never changes
+anything in it except `kit_version`. Run `kit.py check` after every edit.
+
+## Fixed
+
+There is one `[coordinator]` table, and only the coordinator talks to the developer and
+merges. `check` rejects a second coordinator, a `count` on it, and an `integrate` step
+that runs in a worker. The coordinator's agent, model and effort can change. An optional
+`fallback = { agent, model, effort }` names the model that takes over when the first one
+runs out of quota. It replaces the coordinator: end the old session before opening the new one.
+
+## Steps
+
+`[[steps]]` entries run in file order. Add, remove or reorder them freely.
+
+| Key | Values | Meaning |
+|---|---|---|
+| `id` | unique name | Used in handoff file names |
+| `does` | text | What the step does; goes into the worker's task |
+| `run` | `coordinator`, `worker` | Who does it |
+| `when` | `always`, `ui` | `ui` runs only for tasks that change the interface |
+| `models` | list of `{ agent, model, effort }` | In order of preference |
+| `count` | 1 to the number of models | How many of them start at once |
+
+The first `count` models start together. The rest are fallbacks, used when quota runs
+out or after `max_fix_rounds`. To let two models work on the same step and compare the
+results, set `count = 2`; that also doubles its quota use.
+
+Example: an extra review step by a different model.
+
+```toml
+[[steps]]
+id = "review"
+does = "只读审查改动，列出问题、位置和复现条件"
+run = "worker"
+when = "always"
+count = 1
+models = [{ agent = "codex", model = "gpt-6.3-astra", effort = "high" }]
+```
+
+## Other settings
+
+| Key | Meaning |
+|---|---|
+| `language` | `en` or `zh`: the language for the developer, the tracker and the changelogs |
+| `dispatcher` | `orca` starts workers through Orca. `manual` writes the task file and the developer opens the session |
+| `[project]` | Integration branch, tracker and handoff paths, and where worktrees go. Keep `worktree_root` outside the repository and outside synced folders |
+| `limits.max_parallel_workers` | Workers running at once, over all steps |
+| `limits.max_fix_rounds` | Tries per model on the same problem |
+| `limits.max_models_per_step` | Models tried before the coordinator stops and asks the developer |
+| `accounts.strategy` | `weekly_urgency` (Orca only) or `current`, see [accounts.md](accounts.md) |
+| `accounts.switch_margin` | Urgency differences up to this share count as equal |
+| `accounts.weekly_per_5h_window` | Weekly percent that one full 5h window uses. An estimate; correct it from the quota lines in your reports |
+| `accounts.use_system_account` | Orca only. The machine's own sign-in, as opposed to accounts managed by Orca. `last`: only when no managed account fits; `any`: like the others; `never` |
+| `accounts.task_5h_percent` | 5h quota a small, medium or large task needs. Estimates as well |

@@ -1,0 +1,56 @@
+# Starter setup for one subscription: a single Claude plan, no Orca.
+# For another provider, replace agent, model and effort with your own.
+
+kit_version = "0.2.0"
+language = "en"             # language for the developer and the tracker: en | zh
+state = "active"            # adopting (handover in progress) | active; maintained by kit.py
+dispatcher = "manual"       # orca: start workers through Orca | manual: you open each session yourself
+
+[project]
+integration_branch = "main"
+tracker = "docs/TRACKER.md"
+handoffs = "docs/handoffs"
+worktree_root = "~/worktrees/PROJECT"
+
+# Fixed: exactly one coordinator, which talks to the developer. Its model can change, its number cannot.
+[coordinator]
+agent = "claude"
+model = "claude-opus-5-6"
+effort = "medium"
+
+# Steps run in order. Add, change or remove them freely.
+#   run    = "coordinator": the coordinator does it | "worker": given to a worker
+#   when   = "always" | "ui" (only for tasks that change the interface)
+#   models = in order of preference; the first `count` start together, the rest are fallbacks
+#   count  = how many models work on this step at once
+
+[[steps]]
+id = "plan"
+does = "Split the work, set scope and acceptance criteria"
+run = "coordinator"
+when = "always"
+
+[[steps]]
+id = "implement"
+does = "Write the code and tests, and make them pass"
+run = "worker"
+when = "always"
+count = 1
+models = [
+  { agent = "claude", model = "claude-sonnet-5-6", effort = "high" },
+]
+
+[[steps]]
+id = "integrate"
+does = "Review handoffs, merge, run the full test suite, update the tracker"
+run = "coordinator"
+when = "always"
+
+# Failures and convergence. Starting values; adjust them from experience.
+[limits]
+max_parallel_workers = 1
+max_fix_rounds = 2          # tries per model on the same problem before the fallback takes over
+max_models_per_step = 1     # after this many models fail, the coordinator stops and asks the developer
+
+[accounts]
+strategy = "current"        # current: keep the current account | weekly_urgency: use the one most likely to waste weekly quota (Orca only)

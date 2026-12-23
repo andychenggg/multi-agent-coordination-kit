@@ -1,0 +1,56 @@
+# 单订阅起步配置：一个 Claude 订阅，不需要 Orca。
+# 用别家模型时，把 agent / model / effort 换成自己的即可。
+
+kit_version = "0.2.0"
+language = "zh"             # 协调者和开发者沟通、写跟踪表时用的语言：zh | en
+state = "active"            # adopting（交接中）| active（已生效），由 kit.py 维护
+dispatcher = "manual"       # orca：用 Orca 派工 | manual：协调者写好任务书，由开发者开会话
+
+[project]
+integration_branch = "main"
+tracker = "docs/TRACKER.md"
+handoffs = "docs/handoffs"
+worktree_root = "~/worktrees/PROJECT"
+
+# 不可变：只有一个协调者，由它直接对接开发者。型号可以换，数量不能改。
+[coordinator]
+agent = "claude"
+model = "claude-opus-5-6"
+effort = "medium"
+
+# 步骤按顺序执行，可以增删改。
+#   run    = "coordinator" 由协调者自己做 | "worker" 派给 worker
+#   when   = "always" | "ui"（只在任务涉及界面时执行）
+#   models = 按优先级排列；前 count 个同时开工，其余是后备
+#   count  = 这一步同时用几个模型
+
+[[steps]]
+id = "plan"
+does = "拆任务、定范围和验收标准"
+run = "coordinator"
+when = "always"
+
+[[steps]]
+id = "implement"
+does = "写代码和测试，并跑通"
+run = "worker"
+when = "always"
+count = 1
+models = [
+  { agent = "claude", model = "claude-sonnet-5-6", effort = "high" },
+]
+
+[[steps]]
+id = "integrate"
+does = "审核交接、合并、全量回归、更新跟踪表"
+run = "coordinator"
+when = "always"
+
+# 异常与收敛。数字是初始值，按实测调整。
+[limits]
+max_parallel_workers = 1
+max_fix_rounds = 2          # 同一模型修同一问题的轮数，超过就换后备模型
+max_models_per_step = 1     # 换过这么多模型仍失败，协调者停下来问开发者
+
+[accounts]
+strategy = "current"        # current：一直用当前账号 | weekly_urgency：优先用最可能浪费周额度的账号（仅 Orca）
