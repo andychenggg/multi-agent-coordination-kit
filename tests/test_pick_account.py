@@ -181,6 +181,15 @@ class QuotaLearning(unittest.TestCase):
         self.config.write_text("[accounts]\nweekly_per_5h_window = 9\n", encoding="utf-8")
         self.assertEqual(self.coefficient(), 9)
 
+    def test_coefficient_only_includes_the_recent_part_of_the_boundary_delta(self):
+        self.observe(0, 0, name="sample01")
+        self.observe(100, 10, name="sample01", time=NOW + 60_000)
+        self.observe(0, 0, name="sample02")
+        self.observe(60, 30, name="sample02", time=NOW + 120_000)
+        self.observe(0, 0, name="sample03")
+        self.observe(60, 30, name="sample03", time=NOW + 180_000)
+        self.assertEqual(self.coefficient(), 34)
+
     def test_task_p75_prefers_project_then_combines_projects_then_uses_defaults(self):
         record = self.quota.record_task
         for value in range(21, 30):
@@ -309,7 +318,12 @@ class PickAccount(unittest.TestCase):
     def test_unused_is_fallback_unless_explicitly_allowed(self):
         accounts = [account("started", 35, 4, 100), account("unused", 100, 7, 100)]
         self.assertEqual(self.pick(accounts)[1]["account"], "started")
-        self.assertEqual(self.pick(accounts, "--exclude", "started")[1]["account"], "unused")
+        self.assertEqual(self.pick(accounts, "--exclude", "started", "--exclude", "system")[1]["account"], "unused")
+        self.assertEqual(self.pick(accounts, "--allow-unused")[1]["account"], "unused")
+
+    def test_started_system_goes_before_unused_when_it_is_the_only_started_option(self):
+        accounts = [account("unused", 100, 7, 100)]
+        self.assertEqual(self.pick(accounts)[1]["account"], "system")
         self.assertEqual(self.pick(accounts, "--allow-unused")[1]["account"], "unused")
 
     def test_close_accounts_sort_by_weekly_reset_then_id_for_all_sizes(self):
@@ -375,7 +389,7 @@ class PickAccount(unittest.TestCase):
                                      (reading("active"), True), (ValueError("offline"), True)):
             output = io.StringIO()
             with (patch.dict(os.environ, self.env), patch.object(sys, "argv", ["picker", "--now", str(NOW)]),
-                  patch("quota.load_settings", side_effect=lambda: self.load_settings_for_cli()),
+                  patch("quota.load_settings", return_value={"language": "en", "use_system_account": "last"}),
                   patch("quota.load_result", side_effect=[original, retry]) as load,
                   redirect_stdout(output)):
                 pick_account.main()
@@ -383,13 +397,11 @@ class PickAccount(unittest.TestCase):
             self.assertEqual("stale" in output.getvalue(), remains_stale)
             self.assertTrue(output.getvalue().startswith("account: active\n"))
 
-    def load_settings_for_cli(self):
-        return {"language": "en", "use_system_account": "last"}
-
     def test_list_and_pick_warn_when_the_whole_pool_is_projected_to_run_out(self):
         start_a, start_b = account("A", 50, 3, 100), account("B", 55, 3, 100)
         start_b["rateLimits"]["session"] = None
         first = reading("A", start_a["rateLimits"], [start_b])
+        first["codex"]["systemDefault"]["hasAuth"] = False
         self.assertNotIn("projected to run out", self.run_picker(first, "--list").stdout)
         end_a, end_b = account("A", 25, 3, 100), account("B", 20, 3, 100)
         end_b["rateLimits"]["session"] = None
@@ -397,18 +409,40 @@ class PickAccount(unittest.TestCase):
         for entry in (end_a, end_b):
             entry["rateLimits"]["updatedAt"] = later
         second = reading("A", end_a["rateLimits"], [end_b])
+        second["codex"]["systemDefault"]["hasAuth"] = False
         for args in ((), ("--list",)):
             run = self.run_picker(second, *args, now=later)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertIn("projected to run out in 1.0h", run.stdout)
-        unknown = reading("A", end_a["rateLimits"], [end_b], [{"id": "missing"}])
+        unknown = reading("A", end_a["rateLimits"], [end_b])
+        self.assertNotIn("projected to run out", self.run_picker(unknown, now=later).stdout)
+        self.assertIn("system      no quota data", self.run_picker(unknown, "--list", now=later).stdout)
+        unknown["codex"]["systemDefault"]["hasAuth"] = False
+        unknown["codex"]["accounts"] = [{"id": "missing"}]
         self.assertNotIn("projected to run out", self.run_picker(unknown, now=later).stdout)
 
     def test_configured_language_localizes_status_and_bad_config_exits_two(self):
         self.config.write_text('language = "zh"\n', encoding="utf-8")
         result = reading("old", account("old", 80, 5, 80)["rateLimits"], roster=[{"id": "missing"}])
         self.assertIn("缺少额度读数", self.run_picker(result, "--list").stdout)
-        self.config.write_text("[accounts]\nignore_5h = 5\n", encoding="utf-8")
+        self.config.write_text('language = "zh"\n[accounts]\nignore_5h = 5\n', encoding="utf-8")
         run = self.run_picker(result)
         self.assertEqual(run.returncode, 2)
-        self.assertIn("ignore_5h", run.stderr)
+        self.assertIn("ignore_5h 必须是 true 或 false", run.stderr)
+
+    def test_5h_reset_suggestion_is_preserved_when_no_account_fits(self):
+        low = account("low", 50, 6, 20)
+        run = self.run_picker(reading("low", low["rateLimits"]))
+        self.assertEqual(run.returncode, 3)
+        self.assertIn("next 5h reset in 3.0h", run.stdout)
+
+    def test_localized_quota_read_error_exits_two(self):
+        import pick_account
+
+        with (patch.object(sys, "argv", ["picker", "--now", str(NOW)]),
+              patch("quota.load_settings", return_value={"language": "zh"}),
+              patch("quota.load_result", side_effect=ValueError("fixture error")),
+              redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit) as raised):
+            pick_account.main()
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("无法读取额度", error.getvalue())

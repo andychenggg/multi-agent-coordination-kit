@@ -59,6 +59,7 @@ def _raw_accounts(result, agent):
     provider = result.get(agent) or {}
     limits = result.get("rateLimits") or {}
     active = provider.get("activeAccountId")
+    system_auth = (provider.get("systemDefault") or {}).get("hasAuth")
     if agent == "antigravity":
         selected = provider.get("selectedAccountId") or active
         entries = limits.get("antigravityAccounts") or []
@@ -69,7 +70,7 @@ def _raw_accounts(result, agent):
     accounts = {}
 
     def add(account_id, data=None, metadata=None):
-        if not account_id:
+        if not account_id or (agent == "codex" and system_auth is False and is_system(account_id)):
             return
         key = selection_id(account_id)
         known_id, known_data, known_metadata = accounts.get(key, (account_id, {}, {}))
@@ -81,14 +82,19 @@ def _raw_accounts(result, agent):
 
     current = limits.get(agent) or {}
     reading_account = (current.get("usageMetadata") or {}).get("readingAccount") or {}
-    add(active)
-    add(selected)
-    add(reading_account.get("accountId") or active, current)
+    if active != "system" or agent != "codex":
+        add(active)
+    if selected != active:
+        add(selected)
+    if current:
+        add(reading_account.get("accountId") or active, current)
     for entry in entries:
         entry_id = entry.get("accountId")
         add(entry_id or ("system" if agent != "antigravity" else None), entry.get("rateLimits"))
     for entry in provider.get("accounts") or []:
         add(entry.get("id"), metadata=entry)
+    if agent == "codex" and system_auth:
+        add("system")
     return selected, accounts.values()
 
 
@@ -112,7 +118,7 @@ def _account_key(account_id):
 
 
 def _number(value):
-    return type(value) in (int, float) and math.isfinite(value)
+    return type(value) is int or (type(value) is float and math.isfinite(value))
 
 
 def _valid_window(sample):
@@ -189,29 +195,38 @@ def load_settings(config_path=None):
             config_path = Path.cwd() / ".coordination/config.toml"
     path = Path(config_path).resolve()
     config = tomllib.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    language = config.get("language", "en")
+
+    def invalid(english, chinese):
+        raise ValueError(chinese if language == "zh" else english)
+
     accounts = config.get("accounts", {})
     if not isinstance(accounts, dict):
-        raise ValueError("[accounts] must be a table")
+        invalid("[accounts] must be a table", "[accounts] 必须是表")
     fixed_sizes = accounts.get("task_5h_percent", {})
     if not isinstance(fixed_sizes, dict):
-        raise ValueError("[accounts.task_5h_percent] must be a table")
+        invalid("[accounts.task_5h_percent] must be a table", "[accounts.task_5h_percent] 必须是表")
     fixed = [fixed_sizes[size] for size in DEFAULT_TASK_PERCENT if size in fixed_sizes]
     if not all(_number(value) and 0 < value <= 100 for value in fixed) or fixed != sorted(fixed):
-        raise ValueError("[accounts.task_5h_percent] must be ordered numbers in (0, 100]")
-    settings = {**DEFAULTS, **accounts, "language": config.get("language", "en")}
-    for key, lower in (("weekly_per_5h_window", 0), ("switch_margin", 0), ("wake_unused_at", 0)):
+        invalid("[accounts.task_5h_percent] must be ordered numbers in (0, 100]",
+                "[accounts.task_5h_percent] 必须按从小到大填写 (0, 100] 内的数字")
+    settings = {**DEFAULTS, **accounts, "language": language}
+    for key in ("weekly_per_5h_window", "switch_margin", "wake_unused_at"):
         value = settings[key]
         upper = 100 if key == "weekly_per_5h_window" else 1
-        if not _number(value) or not lower <= value <= upper or (upper == 100 and value == 0):
-            raise ValueError(f"[accounts] {key} is out of range")
+        if not _number(value) or not 0 <= value <= upper or (upper == 100 and value == 0):
+            interval = "(0, 100]" if upper == 100 else "[0, 1]"
+            invalid(f"[accounts] {key} must be a number in {interval}",
+                    f"[accounts] {key} 必须是 {interval} 内的数字")
     if type(settings["ignore_5h"]) is not bool:
-        raise ValueError("[accounts] ignore_5h must be true or false")
+        invalid("[accounts] ignore_5h must be true or false", "[accounts] ignore_5h 必须是 true 或 false")
     if settings["use_system_account"] not in ("last", "any", "never"):
-        raise ValueError("[accounts] use_system_account must be last, any, or never")
+        invalid("[accounts] use_system_account must be last, any, or never",
+                "[accounts] use_system_account 必须是 last、any 或 never")
 
     project = path.parent.parent if path.parent.name == ".coordination" else path.parent
     with _learning() as state:
-        settings.update(project=str(project), _learning=state,
+        settings.update(project=str(project), _config_path=path, _learning=state,
                         _coefficient_override=accounts.get("weekly_per_5h_window"),
                         _task_overrides=fixed_sizes)
     settings["task_5h_percent"] = {**DEFAULT_TASK_PERCENT, **fixed_sizes}

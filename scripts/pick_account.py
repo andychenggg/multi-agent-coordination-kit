@@ -34,18 +34,19 @@ def usable(account, need, settings):
 
 def pick(accounts, size, current, exclude, settings, allow_unused=False):
     excluded = {quota.selection_id(account_id) for account_id in exclude}
+    system_policy = _system_policy(settings)
     fits = [account for account in accounts
             if quota.selection_id(account["id"]) not in excluded
+            and (system_policy != "never" or not quota.is_system(account["id"]))
             and usable(account, _task_need(account, size, settings), settings)]
-    if _system_policy(settings) != "any":
-        managed = [account for account in fits if not quota.is_system(account["id"])]
-        if managed or _system_policy(settings) == "never":
-            fits = managed
     if not fits:
         return None
     if not allow_unused:
         started = [account for account in fits if account["week"][2]]
         fits = started or fits
+    if system_policy == "last":
+        managed = [account for account in fits if not quota.is_system(account["id"])]
+        fits = managed or fits
     credited = [account for account in fits if (account.get("resets") or {}).get("availableCount", 0) > 0]
     fits = credited or fits
     highest = max(account["urgency"] for account in fits)
@@ -133,8 +134,10 @@ def _merge_accounts(original, refreshed):
     return list(accounts.values())
 
 
-def _read_for_pick(path, agent, now):
-    settings = quota.load_settings()
+def read_for_pick(path, agent, now, settings=None):
+    """Read, retry stale quotas once, and return selection, accounts, settings and notices."""
+    if settings is None:
+        settings = quota.load_settings()
     result = quota.load_result(path)
     active, accounts = quota.read_accounts(result, agent, now, settings)
     refreshed = None
@@ -143,13 +146,14 @@ def _read_for_pick(path, agent, now):
             refreshed = quota.load_result(path)
         except (ValueError, OSError):
             pass  # Keep and mark the original readings if the retry fails.
-    language = settings["language"]
+    language = settings.get("language", "en")
     changes = quota.observe(result, now, language=language)
-    if refreshed is not None and refreshed != result:
+    has_new_readings = refreshed is not None and refreshed != result
+    if has_new_readings:
         changes += quota.observe(refreshed, now, language=language)
-    settings = quota.load_settings()
+    settings = quota.load_settings(settings.get("_config_path"))
     _, accounts = quota.read_accounts(result, agent, now, settings)
-    if refreshed is not None and refreshed != result:
+    if has_new_readings:
         _, refreshed_accounts = quota.read_accounts(refreshed, agent, now, settings)
         accounts = _merge_accounts(accounts, refreshed_accounts)
     return active, accounts, settings, changes
@@ -186,10 +190,13 @@ def main():
     args = parser.parse_args()
     now = args.now if args.now is not None else int(time.time() * 1000)
 
+    settings = {}
     try:
-        active, accounts, settings, changes = _read_for_pick(args.input, args.agent, now)
+        settings = quota.load_settings()
+        active, accounts, settings, changes = read_for_pick(args.input, args.agent, now, settings)
     except (ValueError, OSError) as error:
-        print(error, file=sys.stderr)
+        prefix = "无法读取额度或设置" if settings.get("language") == "zh" else "cannot read quota or config"
+        print(f"{prefix}: {error}", file=sys.stderr)
         sys.exit(2)
 
     exit_code = 0
