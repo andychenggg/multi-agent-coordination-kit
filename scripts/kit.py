@@ -34,6 +34,7 @@ MANAGED = {
     "assets/WORKER.md": ".coordination/WORKER.md",
     "assets/build-lock.sh": ".coordination/build-lock.sh",
     "scripts/pick_account.py": ".coordination/pick_account.py",
+    "scripts/quota.py": ".coordination/quota.py",
     "NOTICE": ".coordination/NOTICE",
 }
 INVENTORY_TITLES = {
