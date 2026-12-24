@@ -3,6 +3,7 @@ import importlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -82,8 +83,8 @@ class UsageTests(unittest.TestCase):
         self.assertNotIn(PRIVATE_TEXT, output[1])
         return output[1]
 
-    def run_cli(self, status):
-        run = subprocess.run([sys.executable, str(SCRIPTS / "usage.py")], cwd=self.worktree,
+    def run_cli(self, status, script=SCRIPTS / "usage.py"):
+        run = subprocess.run([sys.executable, str(script)], cwd=self.worktree,
                              env=self.env, capture_output=True, text=True, timeout=3)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stderr, "")
@@ -119,7 +120,12 @@ class UsageTests(unittest.TestCase):
     def test_newest_matching_session_without_usage_does_not_reuse_old_request(self):
         self.codex([codex_tokens(400_000)], name="old", age=30)
         self.codex([])
-        self.assertIn("context", self.run_cli("CONTINUE"))
+        self.assertIn("context", self.run_cli("CONTINUE").lower())
+
+    def test_malformed_cwd_does_not_abort_session_search(self):
+        self.codex([codex_tokens(200_000, used=0)], age=30)
+        self.codex([codex_tokens(400_000)], name="malformed", cwd="/invalid\x00directory")
+        self.run_cli("HANDOFF")
 
     def test_codex_reads_tail_with_initial_session_directory(self):
         self.env.pop("CODEX_HOME")
@@ -162,6 +168,7 @@ class UsageTests(unittest.TestCase):
         self.assertIn("window", reason)
 
     def test_claude_uses_five_hour_quota_from_quota_library(self):
+        self.codex([codex_tokens(10, used=10)], age=30)
         self.claude({"input_tokens": 10})
         self.assertIn("5h", self.run_with_quota("STOP", quota_result("claude", used=96)))
 
@@ -183,6 +190,14 @@ class UsageTests(unittest.TestCase):
         self.run_with_quota("CONTINUE", quota_result("claude"))
         self.assertEqual(list(learning.iterdir()), [state])
         self.assertEqual(state.read_text(), "not json")
+
+    def test_installed_script_does_not_create_bytecode_in_project(self):
+        installed = self.config.parent
+        for name in ("usage.py", "quota.py"):
+            shutil.copyfile(SCRIPTS / name, installed / name)
+        self.env.pop("PYTHONDONTWRITEBYTECODE")
+        self.run_cli("CONTINUE", installed / "usage.py")
+        self.assertEqual({path.name for path in installed.iterdir()}, {"config.toml", "usage.py", "quota.py"})
 
     def test_slow_quota_lookup_falls_back_within_two_seconds(self):
         self.claude({"input_tokens": 10})
