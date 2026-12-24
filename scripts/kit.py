@@ -36,6 +36,7 @@ MANAGED = {
     "assets/build-lock.sh": ".coordination/build-lock.sh",
     "assets/coordination.gitignore": ".coordination/.gitignore",
     "scripts/check_config.py": ".coordination/check_config.py",
+    "scripts/dispatch.py": ".coordination/dispatch.py",
     "scripts/pick_account.py": ".coordination/pick_account.py",
     "scripts/quota.py": ".coordination/quota.py",
     "scripts/usage.py": ".coordination/usage.py",
