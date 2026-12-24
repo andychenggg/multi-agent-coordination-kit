@@ -342,6 +342,59 @@ class Dispatch(unittest.TestCase):
         self.assertIn('finish', output)
         self.assertIn('ctx_1', output)
 
+    def test_current_start_checks_selected_quota_and_allows_parallel_workers(self):
+        self.configure('strategy = "weekly_urgency"', 'strategy = "current"')
+        self.configure('max_parallel_workers = 3', 'max_parallel_workers = 2')
+        args = ('--risk', '--current', 'target-account')
+        output = self.cli(*self.start_args(*args), code=3)
+        self.assertIn('No codex account fits a small task', output)
+        self.assertIn('Next 5h reset in', output)
+
+        data = self.read_state()
+        reading = data['pool']['codex']['previous-account']
+        del reading['weekly']
+        self.write_state(data)
+        self.assertIn('No codex account fits', self.cli(*self.start_args(*args), code=3))
+
+        reading['session']['usedPercent'] = 50
+        self.write_state(data)
+        self.cli(*self.start_args(*args))
+        self.cli(*self.start_args(*args, task='R05'))
+        self.assertIn('Parallel worker limit reached', self.cli(*self.start_args(*args, task='R06'), code=3))
+        operations = [row for row in self.commands() if row[1][:2] != ['account', 'list']]
+        self.assertEqual([(row[1][1], row[2]['codex']) for row in operations],
+                         [('worker-start', 'previous-account')] * 2)
+
+    def test_current_start_skips_unsupported_model_on_selected_account(self):
+        self.configure('strategy = "weekly_urgency"', 'strategy = "current"')
+        data = self.read_state()
+        data['pool']['antigravity']['gemini-spare'] = self.quota(75, 5, 80)
+        data['failed_receipts'] = {'worker-start': {'state': 'failed', 'lastError': 'Unknown model'}}
+        self.write_state(data)
+        args = self.start_args('--risk', step='risk_test')
+        self.cli(*args, code=2)
+        data = self.read_state()
+        del data['failed_receipts']
+        self.write_state(data)
+        self.assertIn('does not support the selected model', self.cli(*args, code=3))
+        operations = [row[1][1] for row in self.commands() if row[1][:2] != ['account', 'list']]
+        self.assertEqual(operations, ['worker-start'])
+
+    def test_current_start_and_return_with_only_system_and_no_quota_readings(self):
+        self.configure('strategy = "weekly_urgency"', 'strategy = "current"')
+        data = self.read_state()
+        data['selected'] = {'codex': 'system'}
+        data['pool'] = {'codex': {'system': {}}}
+        self.write_state(data)
+        self.assertIn('ctx_1', self.cli(*self.start_args()))
+        self.assertIn('5h used -, weekly used -', self.finish(outcome='returned'))
+        self.assertIn('ctx_2', self.cli('return', '--dispatch', 'ctx_1', '--body', str(self.spec)))
+        operations = [row for row in self.commands() if row[1][0] == 'orchestration' or row[1][:2] == ['account', 'select']]
+        self.assertEqual([(row[1][1], row[2]['codex']) for row in operations],
+                         [('worker-start', 'system'), ('send', 'system')])
+        workers = json.loads((self.local / 'workers.json').read_text())['workers']
+        self.assertEqual([row['account'] for row in workers.values()], ['system', 'system'])
+
     def test_concurrent_dispatches_share_the_selection_lock(self):
         data = self.read_state()
         data['pool']['codex']['spare-account'] = self.quota(75, 5, 50)
@@ -374,6 +427,24 @@ class Dispatch(unittest.TestCase):
         self.advance(HOUR + 1)
         self.assertIn('idle', self.cli('return', '--dispatch', 'ctx_4', '--body', str(self.spec), code=4))
 
+    def test_current_small_task_model_uses_only_selected_accounts(self):
+        self.configure('strategy = "weekly_urgency"', 'strategy = "current"')
+        data = self.read_state()
+        data['pool']['codex']['previous-account'] = self.quota(25, 5, 80)
+        pool = data['pool']['antigravity']
+        pool['gemini-account'] = self.quota(30, 4, 85)
+        pool['gemini-spare'] = self.quota(90, 2, 85)
+        self.write_state(data)
+        self.cli(*self.start_args())
+
+        data = self.read_state()
+        data['pool']['antigravity']['gemini-account'] = self.quota(90, 4, 85)
+        self.write_state(data)
+        self.cli(*self.start_args(task='R05'))
+        operations = [row for row in self.commands() if row[1][:2] != ['account', 'list']]
+        self.assertEqual([row[1][:2] for row in operations], [['orchestration', 'worker-start']] * 2)
+        self.assertEqual([args[args.index('--agent') + 1] for _, args, *_ in operations], ['codex', 'antigravity'])
+
     def test_unused_account_is_enabled_on_cadence(self):
         data = self.read_state()
         pool = data['pool']['codex']
@@ -399,6 +470,20 @@ class Dispatch(unittest.TestCase):
         self.write_state(data)
         self.assertIn('target-a', self.cli('boot', '--dry-run'))
         self.assertTrue(all(row[:2] == ['orca', ['account', 'list', '--json']] for row in self.commands()))
+
+    def test_current_boot_warms_only_selected_accounts(self):
+        self.configure('strategy = "weekly_urgency"', 'strategy = "current"')
+        data = self.read_state()
+        data['pool']['antigravity']['gemini-spare'] = self.quota(90, 3, 100)
+        for agent in ('codex', 'antigravity'):
+            for account in data['pool'][agent].values():
+                account['session'].update(usedPercent=0, resetsAt='floating')
+        self.write_state(data)
+        for name in data['pool']['codex']:
+            (self.orca_data / 'codex-accounts' / name / 'home').mkdir(parents=True)
+        self.assertIn('Warmup confirmed for 2/2 accounts', self.cli('boot'))
+        self.assertEqual(self.read_state()['attempts'], {'previous-account': 1, 'gemini-account': 1})
+        self.assertFalse(any(row[1][:2] == ['account', 'select'] for row in self.commands()))
 
     def test_boot_paths_spacing_confirmation_retry_and_isolated_failure(self):
         data = self.read_state()
@@ -572,6 +657,32 @@ class Dispatch(unittest.TestCase):
         self.write_state(data)
         self.assertIn('quota', self.cli('return', '--dispatch', 'ctx_1', '--body', str(self.spec), code=4))
         self.assertFalse(any(row[1][:2] == ['orchestration', 'send'] for row in self.commands()))
+
+    def test_current_return_restores_selection_even_when_original_account_is_busy(self):
+        self.configure('strategy = "weekly_urgency"', 'strategy = "current"')
+        data = self.read_state()
+        data['pool']['codex']['previous-account'] = self.quota(35, 5, 80)
+        self.write_state(data)
+        self.cli(*self.start_args('--risk'))
+        self.finish(outcome='returned')
+        self.cli(*self.start_args('--risk', task='R05'))
+
+        data = self.read_state()
+        data['selected']['codex'] = 'target-account'
+        original = data['pool']['codex']['previous-account']
+        original['session']['usedPercent'] = 99
+        self.write_state(data)
+        args = ('return', '--dispatch', 'ctx_1', '--body', str(self.spec))
+        self.assertIn('Original account has insufficient', self.cli(*args, code=4))
+
+        original['session']['usedPercent'] = 20
+        self.write_state(data)
+        self.codex_log(original['weekly']['resetsAt'])
+        self.assertIn('ctx_3', self.cli(*args))
+        operations = [row for row in self.commands() if row[1][1] in ('select', 'send')]
+        self.assertEqual([(row[1][1], row[2]['codex']) for row in operations],
+                         [('select', 'target-account'), ('send', 'previous-account'), ('select', 'previous-account')])
+        self.assertEqual(self.read_state()['selected']['codex'], 'target-account')
 
     def test_round_classification_and_root_limit(self):
         self.assertIn('progress', self.record_round(['a', 'b', 'd']))
