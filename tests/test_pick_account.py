@@ -292,6 +292,17 @@ class PickAccount(unittest.TestCase):
         self.assertEqual(self.pick([passes, fails], "--size", "medium")[1]["account"], "passes")
         self.assertEqual(self.pick([fails], "--size", "medium")[0], 3)
 
+    def test_rounded_zero_task_estimate_does_not_admit_exhausted_windows(self):
+        import quota
+
+        with patch.dict(os.environ, self.env):
+            for _ in range(10):
+                quota.record_task("codex", "unknown", "small", 0, self.project)
+        result = reading("empty-week", account("empty-week", 0, 0.1, 100)["rateLimits"],
+                         [account("empty-5h", 90, 1, 0), account("usable", 50, 6, 100)])
+        run = self.run_picker(result, "--size", "small")
+        self.assertEqual(run.stdout.splitlines()[0], "account: usable")
+
     def test_ignore_5h_checks_weekly_cost_but_ignores_the_5h_balance(self):
         self.config.write_text("[accounts]\nignore_5h = true\nweekly_per_5h_window = 20\n")
         accounts = [account("fits", 8, 0.2, 0), account("below-weekly-cost", 7, 0.1, 100)]
@@ -396,6 +407,25 @@ class PickAccount(unittest.TestCase):
             self.assertEqual(load.call_count, 2)
             self.assertEqual("stale" in output.getvalue(), remains_stale)
             self.assertTrue(output.getvalue().startswith("account: active\n"))
+
+    def test_live_picker_learns_reads_created_during_the_orca_call(self):
+        import pick_account
+
+        clock = NOW
+        limits = account("active", 80, 1, 75)["rateLimits"]
+
+        def orca_result(_):
+            nonlocal clock
+            clock += 60_000
+            limits["updatedAt"] = clock
+            return reading("active", limits)
+
+        with (patch.dict(os.environ, self.env), patch.object(sys, "argv", ["picker"]),
+              patch("pick_account.time.time", side_effect=lambda: clock / 1000),
+              patch("quota.load_result", side_effect=orca_result), redirect_stdout(io.StringIO())):
+            pick_account.main()
+        state = json.loads((self.project / "learning/quota.json").read_text())
+        self.assertEqual(state["readings"]["codex/unknown"]["active"][0][0], clock)
 
     def test_list_and_pick_warn_when_the_whole_pool_is_projected_to_run_out(self):
         start_a, start_b = account("A", 50, 3, 100), account("B", 55, 3, 100)

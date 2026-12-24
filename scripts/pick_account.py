@@ -28,8 +28,8 @@ def _task_need(account, size, settings):
 
 def usable(account, need, settings):
     week, short = account["week"], account["short"]
-    return (week is not None and week[0] >= _weekly_need(account, need, settings)
-            and (short is None or settings.get("ignore_5h") or short[0] >= need))
+    return (week is not None and week[0] > 0 and week[0] >= _weekly_need(account, need, settings)
+            and (short is None or settings.get("ignore_5h") or (short[0] > 0 and short[0] >= need)))
 
 
 def pick(accounts, size, current, exclude, settings, allow_unused=False):
@@ -139,22 +139,25 @@ def read_for_pick(path, agent, now, settings=None):
     if settings is None:
         settings = quota.load_settings()
     result = quota.load_result(path)
-    active, accounts = quota.read_accounts(result, agent, now, settings)
+    read_at = int(time.time() * 1000) if now is None else now
+    active, accounts = quota.read_accounts(result, agent, read_at, settings)
     refreshed = None
     if any(account["stale"] for account in accounts):
         try:
             refreshed = quota.load_result(path)
         except (ValueError, OSError):
             pass  # Keep and mark the original readings if the retry fails.
+        if now is None:
+            read_at = int(time.time() * 1000)
     language = settings.get("language", "en")
-    changes = quota.observe(result, now, language=language)
+    changes = quota.observe(result, read_at, language=language)
     has_new_readings = refreshed is not None and refreshed != result
     if has_new_readings:
-        changes += quota.observe(refreshed, now, language=language)
+        changes += quota.observe(refreshed, read_at, language=language)
     settings = quota.load_settings(settings.get("_config_path"))
-    _, accounts = quota.read_accounts(result, agent, now, settings)
+    _, accounts = quota.read_accounts(result, agent, read_at, settings)
     if has_new_readings:
-        _, refreshed_accounts = quota.read_accounts(refreshed, agent, now, settings)
+        _, refreshed_accounts = quota.read_accounts(refreshed, agent, read_at, settings)
         accounts = _merge_accounts(accounts, refreshed_accounts)
     return active, accounts, settings, changes
 
@@ -171,7 +174,7 @@ def _next_wait(accounts, size, exclude, settings):
         if week is None or short is None or not short[2]:
             continue
         need = _task_need(account, size, settings)
-        if short[0] < need and week[0] >= _weekly_need(account, need, settings):
+        if (short[0] == 0 or short[0] < need) and week[0] > 0 and week[0] >= _weekly_need(account, need, settings):
             waits.append(short[1])
     return min(waits) if waits else None
 
@@ -188,17 +191,17 @@ def main():
     parser.add_argument("--input", help="read saved `orca account list --json` output")
     parser.add_argument("--now", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    now = args.now if args.now is not None else int(time.time() * 1000)
 
     settings = {}
     try:
         settings = quota.load_settings()
-        active, accounts, settings, changes = read_for_pick(args.input, args.agent, now, settings)
+        active, accounts, settings, changes = read_for_pick(args.input, args.agent, args.now, settings)
     except (ValueError, OSError) as error:
         prefix = "无法读取额度或设置" if settings.get("language") == "zh" else "cannot read quota or config"
         print(f"{prefix}: {error}", file=sys.stderr)
         sys.exit(2)
 
+    now = args.now if args.now is not None else int(time.time() * 1000)
     exit_code = 0
     if not args.list:
         zh = settings["language"] == "zh"
