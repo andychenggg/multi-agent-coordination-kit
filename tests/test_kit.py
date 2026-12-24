@@ -152,8 +152,6 @@ model = "claude-opus-5-6"
 [[steps]]
 id = "implement"
 does = '''
-[accounts.task_5h_percent]
-weekly_per_5h_window = 10
 This is literal task text.
 '''
 run = "worker"
@@ -204,7 +202,7 @@ codex = { model = "gpt-6-luna", effort = "low" }
                 self.assertEqual(migrated, config.replace("0.2.0", "0.3.0"))
                 self.assertNotIn("learn", out)
 
-    def test_upgrade_accepts_quoted_keys_and_inline_defaults(self):
+    def test_upgrade_preserves_quoted_and_inline_defaults_with_manual_hint(self):
         base = (KIT / "presets/zh/solo.toml").read_text(encoding="utf-8")
         base = base[:base.index("[accounts]")].replace("0.3.0", "0.2.0")
         legacy = """'accounts' = { strategy = "current", "weekly_per_5h_window" = 1e1, task_5h_percent = { small = 15.0, medium = 35, large = 70 }, ignore_5h = false } # 保留
@@ -214,22 +212,32 @@ codex = { model = "gpt-6-luna", effort = "low" }
         first_table = base.index("[project]")
         config = base[:first_table] + legacy + base[first_table:]
         out, migrated = self.upgrade(config)
-        self.assertEqual(migrated, config.replace("0.2.0", "0.3.0").replace(
-            '"weekly_per_5h_window" = 1e1, task_5h_percent = { small = 15.0, medium = 35, large = 70 }, ',
-            ""))
-        self.assertIn("自动学习", out)
+        self.assertEqual(migrated, config.replace("0.2.0", "0.3.0"))
+        for key in ("weekly_per_5h_window", "task_5h_percent"):
+            self.assertTrue(any(key in line and "手动删除" in line for line in out.splitlines()), out)
 
-    def test_upgrade_leaves_pinned_weekly_value_and_removes_dotted_task_defaults(self):
+    def test_upgrade_preserves_all_defaults_if_one_uses_dotted_keys(self):
         base = (KIT / "presets/en/solo.toml").read_text(encoding="utf-8").replace("0.3.0", "0.2.0")
-        config = base + """'weekly_per_5h_window' = 16
+        config = base + """weekly_per_5h_window = 10
 task_5h_percent . 'small' = 15
 task_5h_percent . 'medium' = 35 # Estimate
 task_5h_percent . 'large' = 70"""
         out, migrated = self.upgrade(config)
-        self.assertEqual(migrated, base.replace("0.2.0", "0.3.0")
-                         + "'weekly_per_5h_window' = 16\n# Estimate\n")
-        self.assertIn("task_5h_percent", out)
-        self.assertNotIn("weekly_per_5h_window", out)
+        self.assertEqual(migrated, config.replace("0.2.0", "0.3.0"))
+        for key in ("weekly_per_5h_window", "task_5h_percent"):
+            self.assertTrue(any(key in line and "manually" in line for line in out.splitlines()), out)
+
+    def test_upgrade_rejects_edits_to_multiline_task_text(self):
+        base = (KIT / "presets/en/solo.toml").read_text(encoding="utf-8").replace("0.3.0", "0.2.0")
+        config = base.replace('does = "Write the code and tests, and make them pass"', """does = '''
+[accounts]
+weekly_per_5h_window = 10
+This is literal task text.
+'''""") + "weekly_per_5h_window = 10\n"
+        out, migrated = self.upgrade(config)
+        self.assertEqual(migrated, config.replace("0.2.0", "0.3.0"))
+        self.assertTrue(any("weekly_per_5h_window" in line and "manually" in line
+                            for line in out.splitlines()), out)
 
 
 class PickAccount(unittest.TestCase):
