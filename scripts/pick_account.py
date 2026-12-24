@@ -41,12 +41,12 @@ def pick(accounts, size, current, exclude, settings, allow_unused=False):
             and usable(account, _task_need(account, size, settings), settings)]
     if not fits:
         return None
-    if not allow_unused:
-        started = [account for account in fits if account["week"][2]]
-        fits = started or fits
     if system_policy == "last":
         managed = [account for account in fits if not quota.is_system(account["id"])]
         fits = managed or fits
+    if not allow_unused:
+        started = [account for account in fits if account["week"][2]]
+        fits = started or fits
     credited = [account for account in fits if (account.get("resets") or {}).get("availableCount", 0) > 0]
     fits = credited or fits
     highest = max(account["urgency"] for account in fits)

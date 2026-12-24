@@ -14,9 +14,12 @@ from pathlib import Path
 MINUTE = 60_000
 HOUR = 60 * MINUTE
 DAY = 24 * HOUR
+WEEK = 7 * DAY
+WEEKLY_USAGE_RETENTION = WEEK + DAY
 RESET_TOLERANCE = 2 * MINUTE
 DEFAULT_COEFFICIENT = 16
 DEFAULT_TASK_PERCENT = {"small": 15, "medium": 40, "large": 75}
+MAX_TASK_SAMPLES = 30
 DEFAULTS = {"weekly_per_5h_window": DEFAULT_COEFFICIENT,
             "task_5h_percent": DEFAULT_TASK_PERCENT, "switch_margin": 0.20,
             "use_system_account": "last", "ignore_5h": False, "wake_unused_at": 0.80}
@@ -145,22 +148,45 @@ def _valid_task_sizes(sizes):
         for samples in sizes.values())
 
 
+def _valid_weekly_record(record):
+    if not isinstance(record, dict) or type(record.get("since")) is not int:
+        return False
+    last, days = record.get("last"), record.get("days")
+    return (isinstance(last, list) and len(last) == 3 and type(last[0]) is int
+            and _valid_window(last[1:]) and isinstance(days, dict)
+            and all(isinstance(entries, list) and all(
+                isinstance(row, list) and len(row) == 2 and type(row[0]) is int
+                and _number(row[1]) and 0 < row[1] <= 100 for row in entries
+            ) for entries in days.values()))
+
+
 def _valid_state(state):
     if not isinstance(state, dict) or not all(isinstance(state.get(key), dict) for key in STATE_KEYS):
         return False
+    weekly = state.get("weekly_usage", {})
     return (all(isinstance(bucket, dict) and all(_valid_readings(rows) for rows in bucket.values())
                 for bucket in state["readings"].values())
             and all(_valid_deltas(rows) for rows in state["deltas"].values())
             and all(_number(value) and value >= 0 for value in state["coefficients"].values())
             and all(isinstance(projects, dict) and all(_valid_task_sizes(sizes) for sizes in projects.values())
-                    for projects in state["tasks"].values()))
+                    for projects in state["tasks"].values())
+            and isinstance(weekly, dict) and all(
+                isinstance(accounts, dict) and all(_valid_weekly_record(row) for row in accounts.values())
+                for accounts in weekly.values()))
+
+
+def _trim_task_samples(tasks):
+    for projects in tasks.values():
+        for sizes in projects.values():
+            for samples in sizes.values():
+                del samples[:-MAX_TASK_SAMPLES]
 
 
 @contextmanager
 def _learning(write=False):
     home = Path(os.environ.get("COORDINATION_KIT_HOME", "~/.multi-agent-coordination-kit")).expanduser()
     path = home / "quota.json"
-    state = {key: {} for key in STATE_KEYS}
+    state = {key: {} for key in (*STATE_KEYS, "weekly_usage")}
     if not write and not path.exists():
         yield state
         return
@@ -172,7 +198,8 @@ def _learning(write=False):
                 loaded = json.loads(path.read_text(encoding="utf-8"))
                 if not _valid_state(loaded):
                     raise ValueError("invalid quota state")
-                state = loaded
+                state.update(loaded)
+                _trim_task_samples(state["tasks"])
             except ValueError:
                 path.replace(path.with_name(f"quota.json.corrupt-{time.time_ns()}"))
         yield state
@@ -284,7 +311,9 @@ def record_task(agent, plan, size, used_5h_percent, project):
     with _learning(write=True) as state:
         projects = state["tasks"].setdefault(_bucket(agent, plan), {})
         sizes = projects.setdefault(_project_key(project), {})
-        sizes.setdefault(size, []).append(min(used_5h_percent, 100))
+        samples = sizes.setdefault(size, [])
+        samples.append(min(used_5h_percent, 100))
+        del samples[:-MAX_TASK_SAMPLES]
 
 
 def _sample_window(raw):
@@ -321,23 +350,67 @@ def _coefficient(deltas):
     return recent, 100 * week / short if short >= 100 else None
 
 
+def _prune_weekly_usage(weekly_usage, now_ms):
+    cutoff = now_ms - WEEKLY_USAGE_RETENTION
+    for accounts in weekly_usage.values():
+        for key, record in list(accounts.items()):
+            if record["last"][0] < cutoff:
+                del accounts[key]
+                continue
+            for day, entries in list(record["days"].items()):
+                recent = [row for row in entries if row[0] >= cutoff]
+                if recent:
+                    record["days"][day] = recent
+                else:
+                    del record["days"][day]
+
+
+def _record_weekly_usage(accounts, key, at, week, window_minutes):
+    record = accounts.get(key)
+    if record is None:
+        accounts[key] = {"since": at, "last": [at, *week], "days": {}}
+        return
+    last_at, used, resets_at = record["last"]
+    if at <= last_at:
+        return
+    increase = 0
+    if _comparable([used, resets_at], week, at):
+        increase = week[0] - used
+    elif week[1] is not None and at < week[1]:
+        expired = resets_at is not None and resets_at <= at
+        started = (_number(window_minutes) and window_minutes > 0
+                   and last_at < week[1] - window_minutes * MINUTE <= at)
+        moved = resets_at is None or week[1] - resets_at > RESET_TOLERANCE
+        if moved and (expired or started):
+            increase = week[0]
+    if increase > 0:
+        # Keep observation timestamps inside each UTC day for the rolling cutoff.
+        record["days"].setdefault(str(at // DAY), []).append([at, increase])
+    record["last"] = [at, *week]
+
+
 def observe(result, now_ms, *, language="en"):
     """Merge new readings and report changes to learned conversion coefficients."""
     messages = []
     with _learning(write=True) as state:
+        weekly_usage = state["weekly_usage"]
+        _prune_weekly_usage(weekly_usage, now_ms)
         changed_buckets = set()
         for agent in ("codex", "antigravity", "claude"):
             _, accounts = _raw_accounts(result, agent)
             for account_id, data, metadata in accounts:
                 at = data.get("updatedAt")
-                if type(at) is not int or not now_ms - DAY <= at <= now_ms:
+                if type(at) is not int or not now_ms - WEEKLY_USAGE_RETENTION <= at <= now_ms:
                     continue
                 short, week = (_sample_window(data.get(key)) for key in ("session", "weekly"))
-                if short is None and week is None:
+                key = _account_key(account_id)
+                if week is not None:
+                    weekly_accounts = weekly_usage.setdefault(agent, {})
+                    _record_weekly_usage(weekly_accounts, key, at, week, data["weekly"].get("windowMinutes"))
+                if at < now_ms - DAY or (short is None and week is None):
                     continue
                 bucket = _bucket(agent, _plan(data, metadata))
                 histories = state["readings"].setdefault(bucket, {})
-                key = _account_key(account_id)
                 history = histories.get(key, [])
                 if history and history[-1][0] >= at:
                     continue
@@ -428,6 +501,34 @@ def pool_urgency(accounts):
     known = [account for account in accounts if account["week"] is not None]
     time_left = sum(account["week_time_left_percent"] for account in known)
     return sum(account["week"][0] for account in known) / time_left if time_left else 0
+
+
+def weekly_usage_share(agent, accounts, now_ms, settings):
+    """Return the pool's past seven days of weekly usage as a share of capacity."""
+    stored = settings.get("_learning", {}).get("weekly_usage", {}).get(agent, {})
+    cutoff = now_ms - WEEK
+    current = []
+    recorded = 0
+    observed = 0
+    covered = 0
+    count = 0
+    for account in accounts:
+        count += 1
+        week = account["week"]
+        if week is not None:
+            current.append(100 - week[0])
+        history = stored.get(_account_key(account["id"]))
+        if history and cutoff <= history["last"][0] <= now_ms:
+            observed += 1
+            covered += history["since"] <= cutoff
+            recorded += sum(points for entries in history["days"].values() for at, points in entries
+                            if cutoff <= at <= now_ms)
+    if not observed and not current:
+        return None
+    share = recorded / (100 * count)
+    if covered < count and current:
+        share = max(share, sum(current) / (100 * len(current)))
+    return share
 
 
 def pool_exhaustion_time(accounts, now_ms):
