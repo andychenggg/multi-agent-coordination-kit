@@ -58,7 +58,9 @@ picks the model and account, puts the previous account selection back and keeps 
 | Compare a round with earlier ones | `round --task R04 --step implement --failed <file>` |
 | A worker has reported | `finish --dispatch <id> --outcome <outcome>` |
 
-`boot` wakes accounts with a tiny message, so that their 5h windows run from the start.
+`boot` wakes accounts with a tiny message, so that their 5h windows run from the start. It
+takes several minutes; run it in the background. `start` prints the dispatch ID and the
+worktree selector. Run `finish` for every report, or its slot and account stay taken.
 
 Exit codes: 2 fix the config or quota reading. 3 no account fits: use the step's next
 model, or wait for the reset it prints. 4 the worker cannot be continued: start a new one
