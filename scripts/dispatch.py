@@ -36,10 +36,17 @@ def run(command, *, timeout=90, **kwargs):
                           timeout=timeout, check=True, **kwargs).stdout
 
 
-def orca(*args, timeout=90):
+def orca(*args, timeout=90, allow_failed=False):
     try:
         return json.loads(run([os.environ.get('ORCA_CLI_COMMAND', 'orca'), *args, '--json'], timeout=timeout))['result']
     except subprocess.CalledProcessError as error:
+        if allow_failed:
+            try:
+                result = json.loads(error.stdout)['result']
+                if result.get('state') == 'failed':
+                    return result
+            except (AttributeError, KeyError, TypeError, ValueError):
+                pass
         details = '\n'.join(part.strip() for part in (error.stderr, error.stdout) if part.strip())
         raise ValueError(details or str(error)) from error
 
@@ -66,6 +73,11 @@ def cases(path):
     return {line.strip() for line in path.read_text().splitlines() if line.strip()} if path else set()
 
 
+def worktree_selector(workspace):
+    if isinstance(workspace, str) and workspace:
+        return workspace if workspace.startswith(('id:', 'identity:', 'folder:')) else f'id:{workspace}'
+
+
 class Dispatch:
     def __init__(self, path, config):
         self.path, self.config = path, config
@@ -77,6 +89,7 @@ class Dispatch:
         self.state = (json.loads(self.state_path.read_text()) if self.state_path.exists() else
                       {'workers': {}, 'rounds': [], 'enabled': {}})
         self.workers, self.rounds = self.state['workers'], self.state['rounds']
+        self.unsupported_models = self.state.setdefault('unsupported_models', {})
         self.metrics = {row['dispatch']: row for row in map(json.loads, self.metrics_path.read_text().splitlines())} \
             if self.metrics_path.exists() else {}
 
@@ -144,7 +157,9 @@ class Dispatch:
 
     def launch(self, *args, current=None):
         try:
-            receipt = orca(*args, timeout=180)
+            receipt = orca(*args, timeout=180, allow_failed=True)
+            if receipt.get('state') == 'failed':
+                return receipt
             ctx = receipt.get('dispatchId') or (current if receipt.get('messageId') else None)
             if isinstance(ctx, str) and ctx and isinstance(receipt.get('workspace') or '', str):
                 return dict(receipt, dispatchId=ctx)
@@ -155,6 +170,19 @@ class Dispatch:
         self.say(f'Dispatch may already have started. Check with {command} before retrying.',
                  f'派工可能已经启动。再次派工前请先运行 {command} 核对。')
         raise ValueError(problem)
+
+    def launch_failed(self, receipt, agent, target, model, *, start=False):
+        self.say('Dispatch start failed.' if start else 'Dispatch send failed.', '派工启动失败。' if start else '退回发送失败。')
+        error = str(receipt.get('lastError') or '')
+        for notice in filter(None, (error or receipt.get('failedStage'), receipt.get('next'))):
+            print(notice)
+        if start and (selector := worktree_selector(receipt.get('workspace'))):
+            flag = f'--worktree {shlex.quote(selector)}'
+            self.say(f'Retry start with {flag} instead of --name.', f'请用 {flag} 重新运行 start，无需再用 --name。')
+        if 'unknown model' in error.lower():
+            self.unsupported_models.setdefault(agent, {}).setdefault(model, {})[target] = now_ms()
+            self.save()
+        return 2
 
     def warmup(self, agent, model, target, active):
         prompt = 'Reply with only: ok'
@@ -191,8 +219,8 @@ class Dispatch:
                         self.say(f'Warmup {agent} {target[:8]}', f'开机 {agent} {target[:8]}')
             if not pending or args.dry_run:
                 return 0
-            self.warm_batch(pending)
-        total = len(pending)
+            sent = self.warm_batch(pending)
+        total, unconfirmed = len(pending), 0
         for attempt in range(2):
             enabled = {}
             sleep(120)
@@ -203,38 +231,49 @@ class Dispatch:
                     agent, target = key
                     active, accounts = pools[agent]
                     reading = account_for(accounts, target)
-                    if reading and reading['short'] and reading['short'][2] and (
-                            (reading['updated_at'] or 0) > (original['updated_at'] or 0)):
-                        del pending[key]
-                        if not original['week'][2] and reading['week'] and reading['week'][2]:
-                            enabled[agent] = sample[1]
-                    else:
+                    updated = (reading['updated_at'] or 0) if reading else 0
+                    fresh = updated > (original['updated_at'] or 0)
+                    if fresh and not original['week'][2] and reading['week'] and reading['week'][2]:
+                        enabled[agent] = sample[1]
+                        original = dict(original, week=reading['week'])
+                    if not (fresh and key in sent and updated >= sent[key] and
+                            (reading['short'] is None or reading['short'][2])):
                         pending[key] = (model, active, original)
+                        continue
+                    del pending[key]
+                    if reading['short'] is None:
+                        unconfirmed += 1
+                        self.say(f'Warmup message sent for {agent} {target[:8]}, but 5h quota is unavailable, so it could not be confirmed.',
+                                 f'{agent} {target[:8]} 已发送开机消息，但读不到 5h 额度，无法确认')
                 if enabled:
                     state = Dispatch(self.path, self.config)
                     state.state['enabled'].update(enabled)
                     state.save()
                 if pending and not attempt:
-                    self.warm_batch(pending)
+                    sent = self.warm_batch(pending)
                 else:
                     break
         for agent, target in pending:
             self.say(f'Warmup failed for {agent} {target[:8]}', f'{agent} {target[:8]} 开机失败')
-        self.say(f'Warmup confirmed for {total - len(pending)}/{total} accounts',
-                 f'已确认 {total - len(pending)}/{total} 个账号开机成功')
+        confirmed = total - len(pending) - unconfirmed
+        self.say(f'Warmup confirmed for {confirmed}/{total} accounts' + (f', {unconfirmed} unconfirmed' if unconfirmed else ''),
+                 f'已确认 {confirmed}/{total} 个账号开机成功' + (f'，{unconfirmed} 个无法确认' if unconfirmed else ''))
         return 2 if pending else 0
 
     def warm_batch(self, pending):
-        next_unused = 0
+        next_unused, sent = 0, {}
         for (agent, target), (model, active, account) in pending.items():
             if not account['week'][2]:
                 if (delay := next_unused - now_ms()) > 0:
                     sleep(delay / 1000)
                 next_unused = now_ms() + 15_000
             try:
+                started = now_ms()
                 self.warmup(agent, model, target, active)
+                sent[agent, target] = started
             except (OSError, ValueError, subprocess.SubprocessError):
                 self.say(f'Warmup command failed for {agent} {target[:8]}', f'{agent} {target[:8]} 开机命令失败')
+        return sent
 
     def need(self, agent, account, size):
         return quota.task_percentages(self.settings, agent, (account or {}).get('plan'))[size]
@@ -292,8 +331,14 @@ class Dispatch:
         agent = model['agent']
         active, accounts = readings or self.read(agent)
         account = account_for(accounts, active)
+        unsupported = self.unsupported_models.get(agent, {}).get(model['model'], {})
+        exclude = {target for target, at in unsupported.items() if now_ms() - at < quota.WEEK}
+        if agent == 'claude' and active in exclude:
+            self.say('The Claude account does not support the selected model', 'Claude 账号不支持所选模型')
+            return 3
         if agent != 'claude':
-            exclude = {row['account'] for row in busy.values() if row['agent'] == agent}
+            occupied = {ctx: row['account'] for ctx, row in busy.items() if row['agent'] == agent}
+            exclude.update(occupied.values())
             current = pick_account._resolve_prefix(args.current or (previous[-1]['account'] if previous else None), accounts)
             pool = self.pool(accounts)
             enabled = self.state['enabled'].get(agent, max((reset_at(a, 'week') - quota.WEEK
@@ -302,8 +347,8 @@ class Dispatch:
             account = pick_account.pick(accounts, args.size, current, exclude, self.settings, allow_unused)
             if account is None:
                 self.say(f'No {agent} account fits a {args.size} task', f'没有 {agent} 账号适合 {args.size} 任务')
-                if exclude:
-                    self.finish_notice(ctx for ctx, row in busy.items() if row['agent'] == agent)
+                if occupied:
+                    self.finish_notice(occupied)
                 if (wait := pick_account._next_wait(accounts, args.size, exclude, self.settings)) is not None:
                     self.say(f'Next 5h reset in {wait / quota.HOUR:.1f}h', f'下次 5 小时重置还有 {wait / quota.HOUR:.1f} 小时')
                 return 3
@@ -317,6 +362,8 @@ class Dispatch:
             receipt = self.launch('orchestration', 'worker-start', '--environment', 'local', '--timeout-ms', '180000',
                                   '--spec-file', str(args.spec),
                                   '--worktree', worktree, '--agent', agent, '--model', model['model'], *flags)
+            if receipt.get('state') == 'failed':
+                return self.launch_failed(receipt, agent, target, model['model'], start=True)
             selector = f'name:{args.name}' if args.name else worktree
             ctx = self.new_dispatch(receipt, account, dict(model, task=args.task, step=args.step, size=args.size,
                                                            account=target, worktree=selector, started=started, risk=args.risk))
@@ -327,10 +374,8 @@ class Dispatch:
 
     def new_dispatch(self, receipt, account, row):
         ctx = receipt['dispatchId']
-        selector = receipt.get('workspace')
-        if selector and not selector.startswith(('id:', 'identity:', 'folder:')):
-            selector = f'id:{selector}'
-        self.workers[ctx] = dict(row, chain=row.get('chain', ctx), baseline=account, at=now_ms(), worktree=selector or row['worktree'])
+        selector = worktree_selector(receipt.get('workspace')) or row['worktree']
+        self.workers[ctx] = dict(row, chain=row.get('chain', ctx), baseline=account, at=now_ms(), worktree=selector)
         for notice in filter(None, (receipt.get('warning'), receipt.get('next'))):
             print(notice)
         return ctx
@@ -376,6 +421,8 @@ class Dispatch:
             sent_at = now_ms()
             receipt = self.launch('orchestration', 'send', '--to', f'dispatch:{ctx}', '--subject', subject,
                                   '--body-file', str(args.body), current=ctx if prior else None)
+            if receipt.get('state') == 'failed':
+                return self.launch_failed(receipt, agent, target, row['model'])
             new_ctx = receipt['dispatchId']
             if new_ctx == ctx and prior:
                 row['at'] = sent_at
