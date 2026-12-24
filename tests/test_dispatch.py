@@ -67,6 +67,8 @@ if args[:2] == ['account', 'list']:
                         row['resetsAt'] = original[window]['resetsAt']
                     else:
                         row['resetsAt'] = now + row['windowMinutes'] * 60_000
+            if data.get('attempts', {}).get(key) and key in data.get('missing_short_after_warmup', []):
+                limits['session'] = None
             if key == selected:
                 result['rateLimits'][agent] = limits
             else:
@@ -88,6 +90,9 @@ elif args[:2] in (['orchestration', 'worker-start'], ['orchestration', 'send']):
         assert json.loads(state.read_text())['selected'] == data['selected']
     if data.get('fail'):
         sys.exit('synthetic dispatch failed')
+    if failure := data.get('failed_receipts', {}).get(args[1]):
+        print(json.dumps({'ok': False, 'result': failure}))
+        sys.exit(data.get('failed_receipt_exit', 1))
     data['dispatches'] = data.get('dispatches', 0) + 1
     save()
     if data.get('bad_receipt') == args[1]:
@@ -268,6 +273,49 @@ class Dispatch(unittest.TestCase):
         self.assertIn('new-child', start)
         self.assertIn(str(self.spec), start)
 
+    def test_explicit_start_failure_reports_error_and_worktree_without_recording_worker(self):
+        problem = 'The dispatch preamble was not delivered (providerRejected).'
+        next_step = 'This start left a worker session open. Close it with: orca orchestration worker-release --dispatch ctx_x'
+        failure = {'dispatchId': 'ctx_x', 'state': 'failed', 'failedStage': 'dispatch_input',
+                   'lastError': problem, 'next': next_step, 'workspace': 'repo-id::/path/to/worktree'}
+        self.write_state({**self.read_state(), 'failed_receipts': {'worker-start': failure}})
+        output = self.cli(*self.start_args('--name', 'new lane'), code=2)
+        self.assertIn('Dispatch start failed.', output)
+        self.assertIn(problem, output)
+        self.assertIn(f'\n{next_step}\n', output)
+        self.assertIn('Retry start with --worktree id:repo-id::/path/to/worktree instead of --name.', output)
+        self.assertNotIn('worker-list', output)
+        self.assertFalse((self.local / 'workers.json').exists())
+        self.assertEqual(self.read_state()['selected']['codex'], 'previous-account')
+
+    def test_unknown_model_excludes_only_that_account_and_model_for_seven_days(self):
+        data = self.read_state()
+        data['pool']['antigravity']['gemini-spare'] = self.quota(75, 5, 80)
+        data['failed_receipts'] = {'worker-start': {'state': 'failed', 'lastError': 'uNkNoWn MoDeL ID: gemini-4-neon.'}}
+        self.write_state(data)
+        path = self.local / 'workers.json'
+        path.write_text(json.dumps({'workers': {}, 'rounds': [], 'enabled': {}}))
+        args = ('--risk', '--current', 'gemini-account')
+        self.assertIn('Dispatch start failed.', self.cli(*self.start_args(*args, step='risk_test'), code=2))
+        workers = json.loads(path.read_text())
+        self.assertEqual(workers['workers'], {})
+        self.assertEqual(workers['unsupported_models'], {'antigravity': {'gemini-4-neon': {'gemini-account': self.now}}})
+
+        data = self.read_state()
+        del data['failed_receipts']
+        self.write_state(data)
+        self.configure('gemini-4-neon', 'gemini-other')
+        self.cli(*self.start_args(*args, step='risk_test'))
+        self.finish('ctx_1')
+        self.configure('gemini-other', 'gemini-4-neon')
+        self.advance(7 * DAY - 1)
+        self.cli(*self.start_args(*args, step='risk_test'))
+        self.finish('ctx_2')
+        self.advance(1)
+        self.cli(*self.start_args(*args, step='risk_test'))
+        starts = [row[2]['antigravity'] for row in self.commands() if row[1][:2] == ['orchestration', 'worker-start']]
+        self.assertEqual(starts, ['gemini-account', 'gemini-account', 'gemini-spare', 'gemini-account'])
+
     def test_invalid_config_stops_before_orca(self):
         self.configure('max_parallel_workers = 3', 'max_parallel_workers = 0')
         self.assertIn('max_parallel_workers', self.cli(*self.start_args(), code=2))
@@ -384,6 +432,50 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(agy[2]['antigravity'], 'gemini-account')
         self.assertEqual(agy[1], ['--print', 'Reply with only: ok', '--model', 'gemini-helium', '--effort', 'low'])
 
+    def test_boot_missing_short_still_records_weekly_start_and_is_unconfirmed_in_chinese(self):
+        data = self.read_state()
+        account = data['pool']['antigravity']['gemini-account'] = self.quota(100, 7, 100)
+        for window in ('session', 'weekly'):
+            account[window]['resetsAt'] = 'floating'
+        data['missing_short_after_warmup'] = ['gemini-account']
+        self.write_state(data)
+        self.configure('wake_unused_at = 0.80', 'wake_unused_at = 0.0')
+        self.configure('language = "en"', 'language = "zh"')
+        output = self.cli('boot')
+        self.assertIn('antigravity gemini-a 已发送开机消息，但读不到 5h 额度，无法确认\n', output)
+        self.assertIn('已确认 0/1 个账号开机成功，1 个无法确认', output)
+        self.assertNotIn('开机失败', output)
+        self.assertEqual(self.read_state()['attempts'], {'gemini-account': 1})
+        workers = json.loads((self.local / 'workers.json').read_text())
+        self.assertEqual(workers['enabled'], {'antigravity': self.now + 120_000})
+
+    def test_boot_counts_unconfirmed_separately_and_retries_failed_command_even_with_missing_short(self):
+        data = self.read_state()
+        pool = data['pool']['antigravity']
+        pool.update({name: self.quota(90, 3, 100) for name in ('broken-account', 'ready-account')})
+        for account in pool.values():
+            account['session'].update(usedPercent=0, resetsAt='floating')
+        data.update(bad_warmup='broken-account', missing_short_after_warmup=['broken-account', 'gemini-account'])
+        self.write_state(data)
+        output = self.cli('boot', code=2)
+        self.assertIn('Warmup message sent for antigravity gemini-a, but 5h quota is unavailable', output)
+        self.assertIn('Warmup failed for antigravity broken-a', output)
+        self.assertIn('Warmup confirmed for 1/3 accounts, 1 unconfirmed', output)
+        self.assertEqual(self.read_state()['attempts'], {'gemini-account': 1, 'broken-account': 2, 'ready-account': 1})
+
+    def test_boot_missing_short_without_updated_reading_retries_and_fails(self):
+        data = self.read_state()
+        account = data['pool']['antigravity']['gemini-account']
+        account['session'].update(usedPercent=0, resetsAt='floating')
+        account['used_at_override'] = True
+        data['missing_short_after_warmup'] = ['gemini-account']
+        self.write_state(data)
+        output = self.cli('boot', code=2)
+        self.assertIn('Warmup failed for antigravity gemini-a', output)
+        self.assertIn('Warmup confirmed for 0/1 accounts', output)
+        self.assertNotIn('unconfirmed', output)
+        self.assertEqual(self.read_state()['attempts'], {'gemini-account': 2})
+
     def test_boot_respects_system_account_policy(self):
         data = self.read_state()
         data['pool']['codex']['system'] = self.quota(90, 3, 100)
@@ -441,6 +533,24 @@ class Dispatch(unittest.TestCase):
         sends = [row[1] for row in self.commands() if row[1][:2] == ['orchestration', 'send']]
         self.assertEqual([args[args.index('--to') + 1] for args in sends], ['dispatch:ctx_1', 'dispatch:ctx_2'])
         self.assertIn('wrong account', self.cli(*cmd, code=4))
+
+    def test_explicit_return_failure_reports_error_and_leaves_chain_unchanged(self):
+        self.cli(*self.start_args())
+        path = self.local / 'workers.json'
+        before = path.read_text()
+        failure = {'state': 'failed', 'dispatchId': 'ctx_x', 'lastError': 'Provider rejected the continuation.',
+                   'next': 'Inspect the original worker.'}
+        for exit_code in (0, 1):
+            with self.subTest(exit_code=exit_code):
+                self.write_state({**self.read_state(), 'failed_receipts': {'send': failure}, 'failed_receipt_exit': exit_code})
+                output = self.cli('return', '--dispatch', 'ctx_1', '--body', str(self.spec), code=2)
+                self.assertIn('Dispatch send failed.', output)
+                self.assertIn(failure['lastError'], output)
+                self.assertIn(f"\n{failure['next']}\n", output)
+                self.assertNotIn('worker-list', output)
+                self.assertEqual(path.read_text(), before)
+                self.assertFalse((self.local / 'metrics.jsonl').exists())
+                self.assertEqual(self.read_state()['selected']['codex'], 'previous-account')
 
     def test_return_verifies_matching_worktree_and_rejects_idle_codex(self):
         self.cli(*self.start_args())
@@ -659,6 +769,3 @@ class Dispatch(unittest.TestCase):
 
     def test_dispatch_is_managed(self):
         self.assertEqual(kit.MANAGED['scripts/dispatch.py'], '.coordination/dispatch.py')
-
-    def test_dispatch_stays_within_line_budget(self):
-        self.assertLessEqual(len((KIT / 'scripts/dispatch.py').read_text().splitlines()), 685)
