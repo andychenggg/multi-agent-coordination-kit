@@ -1,0 +1,401 @@
+"""Dispatch through disposable command-line doubles and quota readings."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from test_kit import DAY, HOUR, KIT, account, kit
+
+FAKE = r'''
+import copy, json, os, sys, time
+from pathlib import Path
+
+root = Path(os.environ['FIXTURE'])
+name, *args = sys.argv
+name = Path(name).name
+state = root / 'state.json'
+data = json.loads(state.read_text())
+now = int((root / 'clock').read_text())
+with (root / 'commands').open('a') as out:
+    print(json.dumps([name, args, data['selected'], os.getenv('CODEX_HOME'), now]), file=out)
+
+def reply(result):
+    print(json.dumps({'ok': True, 'result': result}))
+
+def save():
+    state.write_text(json.dumps(data))
+
+if name != 'orca':
+    if name == 'codex':
+        assert not list(Path.cwd().iterdir()) and sys.stdin.read() == ''
+        home = Path(os.environ['CODEX_HOME'])
+        selected = home.parent.name if home.parent.parent.name == 'codex-accounts' else 'system'
+        if data['selected']['codex'] == 'fallback-target':
+            selected = 'fallback-target'
+    else:
+        selected = data['selected']['antigravity']
+    attempts = data.setdefault('attempts', {})
+    attempts[selected] = attempts.get(selected, 0) + 1
+    save()
+    sys.exit(int(selected == data.get('bad_warmup')))
+
+if args[:2] == ['account', 'list']:
+    result = {'rateLimits': {}}
+    data['reads'] = data.get('reads', 0) + 1
+    for agent, entries in data['pool'].items():
+        selected = data['selected'][agent]
+        result[agent] = {'activeAccountId': selected, 'selectedAccountId': selected,
+                         'accounts': [{'id': key} for key in entries],
+                         'systemDefault': {'hasAuth': 'system' in entries}}
+        rows = []
+        for key, original in entries.items():
+            if key == data.get('gap') and data['reads'] % 2 == 1:
+                continue
+            limits = copy.deepcopy(original)
+            limits['updatedAt'] = now
+            for window in ('session', 'weekly'):
+                row = limits.get(window)
+                if row and row['resetsAt'] == 'floating':
+                    count = data.get('attempts', {}).get(key, 0)
+                    if count >= data.get('wake_after', {}).get(key, 1) and key != data.get('bad_warmup'):
+                        original[window]['resetsAt'] = now + (row['windowMinutes'] - 4) * 60_000
+                        row['resetsAt'] = original[window]['resetsAt']
+                    else:
+                        row['resetsAt'] = now + row['windowMinutes'] * 60_000
+            if key == selected:
+                result['rateLimits'][agent] = limits
+            else:
+                rows.append({'accountId': key, 'rateLimits': limits})
+        field = 'antigravityAccounts' if agent == 'antigravity' else f'inactive{agent.capitalize()}Accounts'
+        result['rateLimits'][field] = rows
+    save()
+    reply(result)
+elif args[:2] == ['account', 'select']:
+    data['selected'][args[args.index('--agent') + 1]] = args[args.index('--account') + 1]
+    save()
+    reply({})
+elif args[:2] in (['orchestration', 'worker-start'], ['orchestration', 'send']):
+    if data.get('slow'):
+        time.sleep(0.12)
+        assert json.loads(state.read_text())['selected'] == data['selected']
+    if data.get('fail'):
+        sys.exit('synthetic dispatch failed')
+    data['dispatches'] = data.get('dispatches', 0) + 1
+    save()
+    reply({'dispatchId': f"ctx_{data['dispatches']}", 'workspace': 'fixture-workspace'})
+elif args[:2] == ['worktree', 'show']:
+    reply({'path': str(root)})
+else:
+    sys.exit(f'unexpected command: {args}')
+'''
+
+
+class Dispatch(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.local = self.root / '.coordination'
+        self.local.mkdir()
+        self.config = self.local / 'config.toml'
+        self.config.write_text((KIT / 'presets/en/author.toml').read_text())
+        self.spec = self.root / 'spec $().md'
+        self.spec.write_text('Example $() `body`')
+        self.clock = self.root / 'clock'
+        self.now = int(time.time() * 1000)
+        self.clock.write_text(str(self.now))
+        self.state = self.root / 'state.json'
+        self.orca_data = self.root / 'orca-data'
+        self.system = self.root / 'default-codex'
+        self.env = {**os.environ, 'PATH': f'{self.root}{os.pathsep}{os.environ["PATH"]}',
+                    'ORCA_CLI_COMMAND': 'orca', 'ORCA_USER_DATA_PATH': str(self.orca_data),
+                    'COORDINATION_KIT_HOME': str(self.root / 'learning'), 'FIXTURE': str(self.root),
+                    'CODEX_HOME': str(self.system), 'HOME': str(self.root),
+                    'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONPATH': str(KIT / 'scripts')}
+        for name in ('orca', 'codex', 'agy'):
+            exe = self.root / name
+            exe.write_text(f'#!{sys.executable}\n' + FAKE)
+            exe.chmod(0o755)
+        self.write_state({'selected': {'codex': 'previous-account', 'antigravity': 'gemini-account',
+                                       'claude': 'system'},
+                          'pool': {'codex': {'target-account': self.quota(85, 2, 80),
+                                             'previous-account': self.quota(25, 5, 10)},
+                                   'antigravity': {'gemini-account': self.quota(90, 3, 85)},
+                                   'claude': {'system': self.quota(90, 3, 85)}}})
+
+    def quota(self, week, days, short):
+        limits = account('fixture', week, days, short)['rateLimits']
+        limits['updatedAt'] = self.now
+        limits['session']['resetsAt'] = self.now + 3 * HOUR
+        limits['weekly']['resetsAt'] = self.now + days * DAY
+        return limits
+
+    def read_state(self):
+        return json.loads(self.state.read_text())
+
+    def write_state(self, state):
+        self.state.write_text(json.dumps(state))
+
+    def configure(self, before, after):
+        self.config.write_text(self.config.read_text().replace(before, after))
+
+    def advance(self, milliseconds):
+        self.clock.write_text(str(int(self.clock.read_text()) + milliseconds))
+
+    def args(self, *args):
+        preamble = ('import os, pathlib, sys, dispatch; '
+                    'clock = pathlib.Path(os.environ["FIXTURE"]) / "clock"; '
+                    'dispatch.now_ms = lambda: int(clock.read_text()); '
+                    'dispatch.sleep = lambda seconds: clock.write_text(str(dispatch.now_ms() + seconds * 1000)); '
+                    'sys.exit(dispatch.main())')
+        return [sys.executable, '-c', preamble, *args]
+
+    def cli(self, *args, code=0):
+        result = subprocess.run(self.args(*args), cwd=self.root, env=self.env,
+                                text=True, capture_output=True, timeout=12)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return result.stdout + result.stderr
+
+    def commands(self):
+        log = self.root / 'commands'
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def start_args(self, *args, task='R04', size='small'):
+        return ('start', '--task', task, '--step', 'implement', '--size', size,
+                '--spec', str(self.spec), *args)
+
+    def finish(self, dispatch='ctx_1', outcome='passed', *args):
+        return self.cli('finish', '--dispatch', dispatch, '--outcome', outcome, *args)
+
+    def metrics(self):
+        return [json.loads(line) for line in (self.local / 'metrics.jsonl').read_text().splitlines()]
+
+    def record_round(self, failed, *args, task='R04', step='implement', code=0):
+        path = self.root / 'failed.txt'
+        path.write_text('\n'.join(failed))
+        return self.cli('round', '--task', task, '--step', step, '--failed', str(path), *args, code=code)
+
+    def test_failed_start_restores_previous_selection(self):
+        self.write_state({**self.read_state(), 'fail': True})
+        self.assertIn('synthetic dispatch failed', self.cli(*self.start_args('--name', 'new lane'), code=2))
+        switched = [row for row in self.commands() if row[1][:2] != ['account', 'list']]
+        self.assertEqual([row[1][1] for row in switched], ['select', 'worker-start', 'select'])
+        self.assertEqual(switched[0][1][-1], 'target-account')
+        self.assertEqual(switched[2][1][-1], 'previous-account')
+        start = switched[1][1]
+        self.assertIn('--environment', start)
+        self.assertIn('local', start)
+        self.assertIn('new-child', start)
+        self.assertIn(str(self.spec), start)
+
+    def test_invalid_config_stops_before_orca(self):
+        self.configure('max_parallel_workers = 3', 'max_parallel_workers = 0')
+        self.assertIn('max_parallel_workers', self.cli(*self.start_args(), code=2))
+        self.assertEqual(self.commands(), [])
+
+    def test_start_retries_missing_excludes_busy_and_limits_parallelism(self):
+        data = self.read_state()
+        data['pool']['codex']['spare-account'] = self.quota(60, 5, 50)
+        data['gap'] = 'target-account'
+        self.write_state(data)
+        self.configure('max_parallel_workers = 3', 'max_parallel_workers = 2')
+        self.assertIn('ctx_1', self.cli(*self.start_args('--worktree', 'name:one')))
+        self.assertIn('ctx_2', self.cli(*self.start_args('--worktree', 'name:two', task='R05')))
+        self.cli(*self.start_args(task='R06'), code=3)
+        starts = [row for row in self.commands() if row[1][:2] == ['orchestration', 'worker-start']]
+        self.assertEqual([row[2]['codex'] for row in starts], ['target-account', 'spare-account'])
+        self.assertEqual(self.read_state()['selected']['codex'], 'previous-account')
+
+    def test_concurrent_dispatches_share_the_selection_lock(self):
+        data = self.read_state()
+        data['pool']['codex']['spare-account'] = self.quota(60, 5, 50)
+        self.write_state({**data, 'slow': True})
+        runs = [subprocess.Popen(self.args(*self.start_args(task=task)), cwd=self.root,
+                                 env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                for task in ('R04', 'R05')]
+        for run in runs:
+            stdout, stderr = run.communicate(timeout=12)
+            self.assertEqual(run.returncode, 0, stdout + stderr)
+        operations = [row[1][1] for row in self.commands() if row[1][:2] != ['account', 'list']]
+        self.assertEqual(operations, ['select', 'worker-start', 'select'] * 2)
+
+    def test_model_choice_risk_fallback_and_claude_default(self):
+        data = self.read_state()
+        data['pool']['codex']['target-account'] = self.quota(25, 6, 80)
+        self.write_state(data)
+        self.cli(*self.start_args())
+        self.cli(*self.start_args('--risk', task='R05'))
+        self.finish('ctx_1', 'model_switch')
+        self.cli(*self.start_args('--next-model', task='R05'))
+        self.configure('agent = "codex", model = "gpt-6.2-sol"', 'agent = "claude", model = "claude-test"')
+        self.finish('ctx_2')
+        self.cli(*self.start_args('--risk', task='R06'))
+        starts = [row[1] for row in self.commands() if row[1][:2] == ['orchestration', 'worker-start']]
+        self.assertEqual([args[args.index('--agent') + 1] for args in starts],
+                         ['antigravity', 'codex', 'antigravity', 'claude'])
+        self.assertFalse(any(row[1][2:4] == ['--agent', 'claude'] for row in self.commands()
+                             if row[1][:2] == ['account', 'select']))
+        self.advance(HOUR + 1)
+        self.assertIn('idle', self.cli('return', '--dispatch', 'ctx_4', '--body', str(self.spec), code=4))
+
+    def test_unused_account_is_enabled_on_cadence(self):
+        data = self.read_state()
+        pool = data['pool']['codex']
+        steady = pool['target-account'] = self.quota(80, 6.95, 80)
+        steady['weekly']['resetsAt'] = int(steady['weekly']['resetsAt'])
+        pool['unused-account'] = self.quota(100, 7, 100)
+        pool['unused-account']['weekly']['resetsAt'] = 'floating'
+        pool['unused-account']['rateLimitResetCredits'] = {'availableCount': 1}
+        self.write_state(data)
+        self.cli(*self.start_args())
+        self.finish()
+        self.advance(3 * DAY)
+        self.cli(*self.start_args(task='R05'))
+        starts = [row[2]['codex'] for row in self.commands()
+                  if row[1][:2] == ['orchestration', 'worker-start']]
+        self.assertEqual(starts, ['target-account', 'unused-account'])
+
+    def test_boot_dry_run_sends_nothing(self):
+        data = self.read_state()
+        pool = data['pool']['codex']
+        pool['target-account']['session']['usedPercent'] = 0
+        pool['target-account']['session']['resetsAt'] = 'floating'
+        self.write_state(data)
+        self.assertIn('target-a', self.cli('boot', '--dry-run'))
+        self.assertTrue(all(row[:2] == ['orca', ['account', 'list', '--json']] for row in self.commands()))
+
+    def test_boot_paths_spacing_confirmation_retry_and_isolated_failure(self):
+        data = self.read_state()
+        pool = data['pool']['codex']
+        pool.update({name: self.quota(90, 4, 100) for name in ('system', 'fallback-target', 'broken-account')})
+        pool['target-account']['session']['usedPercent'] = 0
+        for entry in [*pool.values(), *data['pool']['antigravity'].values()]:
+            if entry['session']['usedPercent'] in (0, 15):
+                entry['session'].update(usedPercent=0, resetsAt='floating')
+        pool['week-only'] = self.quota(90, 3, 90)
+        del pool['week-only']['session']
+        pool['unused-account'] = self.quota(100, 7, 100)
+        pool['unused-account']['weekly']['resetsAt'] = 'floating'
+        pool['unused-account']['session']['resetsAt'] = 'floating'
+        data.update(wake_after={'target-account': 2}, bad_warmup='broken-account')
+        self.write_state(data)
+        for name in ('target-account', 'broken-account'):
+            (self.orca_data / 'codex-accounts' / name / 'home').mkdir(parents=True)
+        self.assertIn('failed', self.cli('boot', code=2))
+        self.assertEqual(self.read_state()['selected'], data['selected'])
+        self.assertEqual(self.read_state()['attempts'],
+                         {'target-account': 2, 'fallback-target': 1, 'broken-account': 2,
+                          'gemini-account': 1, 'system': 1})
+        calls = [row for row in self.commands() if row[0] != 'orca']
+        self.assertTrue(all(b[-1] - a[-1] >= 15_000 for a, b in zip(calls, calls[1:])))
+        self.assertGreaterEqual(calls[5][-1] - calls[4][-1], 120_000)
+        self.assertIn('--skip-git-repo-check', calls[0][1])
+        self.assertIn('--print', next(row[1] for row in calls if row[0] == 'agy'))
+
+    def test_boot_rolling_share_wakes_unused_accounts(self):
+        data = self.read_state()
+        data['pool']['codex'] = {'unused-account': self.quota(100, 7, 100),
+                                 'spent-account': self.quota(0, 4, 0)}
+        data['selected']['codex'] = 'spent-account'
+        for window in data['pool']['codex']['unused-account'].values():
+            if isinstance(window, dict):
+                window['resetsAt'] = 'floating'
+        self.write_state(data)
+        self.configure('wake_unused_at = 0.80', 'wake_unused_at = 0.50')
+        (self.orca_data / 'codex-accounts' / 'unused-account' / 'home').mkdir(parents=True)
+        self.cli('boot')
+        self.assertEqual(self.read_state()['attempts'], {'unused-account': 1})
+
+    def test_return_keeps_chain_and_warns_about_reading(self):
+        self.assertIn('record', self.cli('return', '--dispatch', 'ctx_missing', '--body', str(self.spec), code=4))
+        self.cli(*self.start_args())
+        self.advance(60_000)
+        self.finish('ctx_1', 'returned')
+        data = self.read_state()
+        data.update(gap='target-account', reads=0)
+        self.write_state(data)
+        cmd = ('return', '--dispatch', 'ctx_1', '--body', str(self.spec))
+        text = self.cli(*cmd)
+        self.assertIn('ctx_2', text)
+        self.assertIn('could not verify', text)
+        self.assertEqual(self.read_state()['selected']['codex'], 'previous-account')
+        self.advance(60_000)
+        self.finish('ctx_2', 'returned')
+        logs = self.system / 'sessions'
+        logs.mkdir(parents=True)
+        stamp = time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(int(self.clock.read_text()) / 1000 + 1))
+        reset = data['pool']['codex']['previous-account']['weekly']['resetsAt'] // 1000
+        events = [{'type': 'session_meta', 'payload': {'cwd': str(self.root)}},
+                  {'timestamp': stamp, 'type': 'event_msg', 'payload': {'type': 'token_count',
+                   'rate_limits': {'secondary': {'resets_at': reset}}}}]
+        (logs / 'rollout-test.jsonl').write_text('\n'.join(map(json.dumps, events)))
+        self.assertIn('wrong account', self.cli(*cmd))
+        sends = [row[1] for row in self.commands() if row[1][:2] == ['orchestration', 'send']]
+        self.assertEqual([args[args.index('--to') + 1] for args in sends], ['dispatch:ctx_1', 'dispatch:ctx_2'])
+        self.advance(4 * HOUR + 1)
+        self.assertIn('idle', self.cli(*cmd, code=4))
+
+    def test_return_rejects_insufficient_original_account(self):
+        self.cli(*self.start_args())
+        data = self.read_state()
+        data['pool']['codex']['target-account']['session']['usedPercent'] = 99
+        self.write_state(data)
+        self.assertIn('quota', self.cli('return', '--dispatch', 'ctx_1', '--body', str(self.spec), code=4))
+        self.assertFalse(any(row[1][:2] == ['orchestration', 'send'] for row in self.commands()))
+
+    def test_round_classification_and_root_limit(self):
+        self.assertIn('progress', self.record_round(['a', 'b', 'd']))
+        not_run = self.root / 'not-run.txt'
+        not_run.write_text('c\n')
+        self.assertIn('progress', self.record_round(['b', 'c'], '--not-run', str(not_run)))
+        self.assertIn('next model', self.record_round(['b'], step='implement'))
+        self.assertIn('no_progress', self.record_round(['b', 'c'], code=5))
+        self.assertIn('progress', self.record_round(['a'], task='R04-2', step='risk_test'))
+        self.assertIn('regression', self.record_round(['x'], task='R04-2', step='risk_test', code=5))
+        self.cli(*self.start_args(task='R04-2'), code=6)
+        self.cli(*self.start_args('--over-limit', task='R04-2'))
+        self.cli('return', '--dispatch', 'ctx_1', '--body', str(self.spec), code=6)
+        self.assertIn('all passed', self.record_round([], task='R04-2'))
+
+    def test_finish_learns_records_null_at_reset_and_enforces_weekly_ratio(self):
+        self.configure('max_task_quota_ratio = 3.0', 'max_task_quota_ratio = 1.0')
+        data = self.read_state()
+        del data['pool']['codex']['target-account']['session']
+        self.write_state(data)
+        self.cli(*self.start_args())
+        self.advance(60_000)
+        data = self.read_state()
+        data['pool']['codex']['target-account']['weekly']['usedPercent'] += 4
+        self.write_state(data)
+        self.finish('ctx_1', 'passed', '--asked', '2')
+        row = self.metrics()[0]
+        self.assertEqual((row['account'], row['used_weekly'], row['used_5h'], row['asked']),
+                         ('target-a', 4, None, 2))
+        learned = json.loads((self.root / 'learning' / 'quota.json').read_text())
+        self.assertIn([25.0], learned['tasks']['codex/unknown'][str(self.root)].values())
+        self.cli(*self.start_args(task='R04-2'), code=6)
+        self.cli(*self.start_args('--over-limit', task='R04-2'))
+        self.advance(3 * DAY)
+        self.finish('ctx_2', 'abandoned')
+        self.assertIsNone(self.metrics()[1]['used_weekly'])
+
+    def test_summary_reports_latest_ten_and_problem_counts(self):
+        self.record_round(['counterexample'], task='R01', step='risk_test')
+        self.record_round(['post-merge-failure'], task='R01', step='integrate')
+        for number in range(1, 11):
+            self.cli(*self.start_args(task=f'R{number:02}'))
+            self.advance(60_000)
+            output = self.finish(f'ctx_{number}', 'passed', '--asked', '1')
+        self.assertIn('summary', output)
+        summary = self.cli('summary')
+        self.assertIn('9/10', summary)
+        self.assertIn('Independent test issues: 1', summary)
+        self.assertIn('Post-merge regression issues: 1', summary)
+        self.assertIn('R01', summary)
+
+    def test_dispatch_is_managed(self):
+        self.assertEqual(kit.MANAGED['scripts/dispatch.py'], '.coordination/dispatch.py')
