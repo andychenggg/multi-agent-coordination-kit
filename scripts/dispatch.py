@@ -243,7 +243,8 @@ class Dispatch:
         if override:
             return False
         root = root_task(task)
-        rounds = len(rows := [r for r in self.rounds if root_task(r['task']) == root]) - len({(r['task'], r['step']) for r in rows})
+        rows = [row for row in self.rounds if root_task(row['task']) == root]
+        rounds = len(rows) - len({(row['task'], row['step']) for row in rows})
         steps = {(r['task'], r['step']) for r in self.workers.values() if root_task(r['task']) == root}
         steps.add((task, step))
         ratio = sum(r['quota_ratio'] or 0 for r in [*self.metrics.values(), *([extra] if extra else [])]
@@ -433,9 +434,11 @@ class Dispatch:
         self.rounds.append(dict(task=args.task, step=args.step, failed=sorted(failed), model=model))
         self.save()
         print(result)
+        # The first record per (task, step) is the initial delivery, not a fix round.
+        model_rounds = sum(r['model'] == model for r in history[1:]) + bool(history)
         if not failed:
             self.say('All passed', '全部通过')
-        elif result != 'progress' or sum(r['model'] == model for r in history[1:]) + bool(history) >= self.limits['max_fix_rounds']:
+        elif result != 'progress' or model_rounds >= self.limits['max_fix_rounds']:
             self.say('Start the next model with the handoff', '用交接记录启动下一个模型')
         else:
             self.say('Return the failures to the same worker', '把失败用例退回给同一个 worker')

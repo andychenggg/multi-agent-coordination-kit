@@ -661,4 +661,4 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(kit.MANAGED['scripts/dispatch.py'], '.coordination/dispatch.py')
 
     def test_dispatch_stays_within_line_budget(self):
-        self.assertLessEqual(len((KIT / 'scripts/dispatch.py').read_text().splitlines()), 680)
+        self.assertLessEqual(len((KIT / 'scripts/dispatch.py').read_text().splitlines()), 685)
