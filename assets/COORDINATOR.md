@@ -62,7 +62,8 @@ picks the model and account, puts the previous account selection back and keeps 
 takes several minutes; run it in the background. `start` prints the dispatch ID and the
 worktree selector. Run `finish` for every report, or its slot and account stay taken.
 
-Exit codes: 2 fix the config or quota reading. 3 no account fits: use the step's next
+Exit codes: 2 fix what the message names (config, quota reading or a failed start; it says
+whether a worker may already be running). 3 no account fits: use the step's next
 model, or wait for the reset it prints. 4 the worker cannot be continued: start a new one
 with the handoff. 6 the task reached its limit: ask the developer.
 

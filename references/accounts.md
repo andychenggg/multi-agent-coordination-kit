@@ -59,6 +59,7 @@ reads the quota again two minutes later to confirm.
 - **It wakes only accounts whose week is already running.** A week that has not started
   does not expire, so those accounts stay in reserve, unless the last week used at least
   `wake_unused_at` of all quota.
+- **No 5h reading afterwards**: the account is listed as "unconfirmed", not as failed.
 
 ## 3. Learn: the estimates adjust themselves
 
@@ -83,6 +84,8 @@ It holds short account IDs and percentages, no email addresses or tokens, and is
   a new session after 1 hour for Claude and 4 hours for the others.
 - For long tasks, the worker commits and updates its handoff file as it goes. When quota
   runs short, a new worker on another account continues from there.
+- Accounts of one product can offer different models. If a start fails because the account
+  lacks the model, `dispatch.py` skips that pair for 7 days.
 
 ## The `system` account (Orca only)
 
