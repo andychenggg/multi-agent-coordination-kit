@@ -129,9 +129,16 @@ class CheckConfig(unittest.TestCase):
 
     def test_steps_are_unique_and_use_safe_names(self):
         for name in ("plan", "../escape", "a/b", "a\\b", "two words", ".", "..",
-                     "a\0b", "C:drive", "NUL", "trailing.", 9, []):
+                     "a\0b", "C:drive", "trailing.", 9, []):
             with self.subTest(name=name):
                 self.assert_rejected(("steps", "1", "id"), name)
+
+    def test_step_id_accepts_any_name_matching_the_pattern(self):
+        for name in ("NUL", "a" * 256, "界面-设计.v2"):
+            with self.subTest(name=name):
+                config = author()
+                config["steps"][1]["id"] = name
+                self.assertEqual(self.check(config), ([], []))
 
     def test_step_count_limits(self):
         self.assert_rejected(("steps", "1", "count"), 0)
@@ -216,6 +223,26 @@ class CheckConfig(unittest.TestCase):
         errors, _ = self.check(config)
         self.assertEqual(len(errors), 2)
         self.assertTrue(all("expected" in error and error.endswith(".") for error in errors))
+
+    def test_optional_quota_errors_suggest_automatic_learning(self):
+        for language, hint in (
+            ("en", "You can remove this setting to let the script learn automatically."),
+            ("zh", "想让脚本自动学习，可以删掉这一项。"),
+        ):
+            for key, value in (
+                ("weekly_per_5h_window", -1),
+                ("task_5h_percent", "not a table"),
+                ("task_5h_percent", {"small": False}),
+                ("task_5h_percent", {"small": 41}),
+            ):
+                with self.subTest(language=language, key=key, value=value):
+                    config = author()
+                    config["language"] = language
+                    config["accounts"][key] = value
+                    errors, _ = self.check(config)
+                    self.assertEqual(len(errors), 1)
+                    self.assertIn(f"accounts.{key}", errors[0])
+                    self.assertTrue(errors[0].endswith(hint), errors)
 
 
 class StandaloneCheck(unittest.TestCase):

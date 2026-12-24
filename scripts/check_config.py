@@ -16,7 +16,6 @@ LANGUAGES = ("en", "zh")
 MISSING = object()
 MODEL_KEYS = ("agent", "model", "effort")
 TASK_DEFAULTS = {"small": 15, "medium": 40, "large": 75}
-RESERVED_NAMES = re.compile(r"(?:CON|PRN|AUX|NUL|(?:COM|LPT)[1-9¹²³])", re.IGNORECASE)
 
 
 def shown(value):
@@ -34,9 +33,7 @@ def finite_number(value):
 
 
 def safe_name(value):
-    return (type(value) is str and re.fullmatch(r"[\w-](?:[\w.-]*[\w-])?", value)
-            and len(value.encode("utf-8")) <= 255
-            and not RESERVED_NAMES.fullmatch(value.split(".", 1)[0]))
+    return type(value) is str and re.fullmatch(r"[\w-](?:[\w.-]*[\w-])?", value)
 
 
 class Diagnostics:
@@ -47,8 +44,13 @@ class Diagnostics:
 
     def bad(self, field, value, en, zh):
         current_en, current_zh = shown(value)
-        self.errors.append(f"`{field}` 当前为 {current_zh}，应{zh}。" if self.zh
-                           else f"`{field}` is {current_en}. The expected setting is {en}.")
+        message = (f"`{field}` 当前为 {current_zh}，应{zh}。" if self.zh
+                   else f"`{field}` is {current_en}. The expected setting is {en}.")
+        if (field in ("accounts.weekly_per_5h_window", "accounts.task_5h_percent")
+                or field.startswith("accounts.task_5h_percent.")):
+            message += ("想让脚本自动学习，可以删掉这一项。" if self.zh
+                        else " You can remove this setting to let the script learn automatically.")
+        self.errors.append(message)
 
     def warn(self, en, zh):
         self.warnings.append(zh if self.zh else en)
@@ -268,9 +270,8 @@ def check_steps(config, diagnostics, limits, dispatcher):
             continue
         name = step.get("id", MISSING)
         if not safe_name(name):
-            diagnostics.bad(f"{path}.id", name, "a non-reserved filename of at most 255 bytes, "
-                            "using letters, digits, underscores, hyphens or interior dots",
-                            "填写不超过 255 字节的非保留文件名，可用字母、数字、下划线、连字符或中间的点")
+            diagnostics.bad(f"{path}.id", name, "a filename using letters, digits, underscores, "
+                            "hyphens or interior dots", "填写由字母、数字、下划线、连字符或中间的点组成的文件名")
             name = None
         elif name in ids:
             diagnostics.bad(f"{path}.id", name, "a unique step ID", "填写唯一的步骤 ID")
