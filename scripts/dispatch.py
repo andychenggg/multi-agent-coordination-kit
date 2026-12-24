@@ -40,7 +40,8 @@ def orca(*args):
     try:
         return json.loads(run([os.environ.get('ORCA_CLI_COMMAND', 'orca'), *args, '--json']))['result']
     except subprocess.CalledProcessError as error:
-        raise ValueError(error.stderr.strip() or error.stdout.strip() or str(error)) from error
+        details = '\n'.join(part.strip() for part in (error.stderr, error.stdout) if part.strip())
+        raise ValueError(details or str(error)) from error
     except KeyError as error:
         raise ValueError('Orca returned no result') from error
 
@@ -72,6 +73,8 @@ def usage(before, after, window):
     used = before[window][0] - after[window][0]
     if old_reset and (not new_reset or after['read_at'] >= old_reset or
                       abs(new_reset - old_reset) > quota.RESET_TOLERANCE):
+        return None
+    if not old_reset and after['read_at'] - before['read_at'] >= before[window][1]:
         return None
     return used if used >= 0 else None
 
@@ -122,6 +125,11 @@ class Dispatch:
             account['read_at'] = at
         return quota.selection_id(active), accounts
 
+    def pool(self, accounts):
+        if self.settings['use_system_account'] == 'never':
+            return [a for a in accounts if not quota.is_system(a['id'])]
+        return accounts
+
     def read(self, agent, target=None):
         active, accounts = self.accounts(agent, self.sample())
         relevant = accounts if target is None else [account_for(accounts, target)]
@@ -152,16 +160,16 @@ class Dispatch:
 
     def warmup(self, agent, model, target, active):
         prompt = 'Reply with only: ok'
-        args = ['--model', model['model'], '--effort', model['effort']]
+        args = [model['model'], '--effort', model['effort']]
         if agent == 'antigravity':
             with self.selected(agent, target, active):
-                run(['agy', '--print', prompt, *args])
+                run(['agy', '--print', prompt, '--model', *args])
             return
         home = codex_accounts() / target / 'home'
         managed = not quota.is_system(target) and home.is_dir()
         previous = target if managed or quota.is_system(target) else active
         with tempfile.TemporaryDirectory() as cwd, self.selected(agent, target, previous):
-            run(['codex', 'exec', '--skip-git-repo-check', '-s', 'read-only', '-m', *args[1:], prompt],
+            run(['codex', 'exec', '--skip-git-repo-check', '-s', 'read-only', '-m', *args, prompt],
                 cwd=cwd, env={**os.environ, 'CODEX_HOME': str(home if managed else default_codex_home())})
 
     def boot(self, args):
@@ -174,8 +182,9 @@ class Dispatch:
                 if agent not in ('codex', 'antigravity'):
                     continue
                 active, accounts = self.accounts(agent, sample)
-                share = quota.weekly_usage_share(agent, accounts, sample[1], self.settings)
-                for a in accounts:
+                pool = self.pool(accounts)
+                share = quota.weekly_usage_share(agent, pool, sample[1], self.settings)
+                for a in pool:
                     target = quota.selection_id(a['id'])
                     if a['short'] and not a['short'][2] and pick_account.usable(
                             a, self.need(agent, a, 'small'), self.settings) and (
@@ -184,6 +193,8 @@ class Dispatch:
                         self.say(f'Warmup {agent} {target[:8]}', f'开机 {agent} {target[:8]}')
             if pending and not args.dry_run:
                 self.warm_batch(pending)
+        if not pending:
+            self.say('No accounts need warmup', '没有账号需要开机')
         if args.dry_run or not pending:
             return 0
         total = len(pending)
@@ -255,7 +266,7 @@ class Dispatch:
         small = step.get('small_task_model')
         if args.size == 'small' and not args.risk and small and small['agent'] != primary['agent']:
             first, alternative = (self.read(m['agent']) for m in (primary, small))
-            if quota.pool_urgency(first[1]) < 1 <= quota.pool_urgency(alternative[1]):
+            if quota.pool_urgency(self.pool(first[1])) < 1 <= quota.pool_urgency(self.pool(alternative[1])):
                 return small, alternative
             return primary, first
         return primary, None
@@ -267,7 +278,7 @@ class Dispatch:
         if step is None or (step.get('when') == 'risk' and not args.risk):
             self.say(f'Cannot dispatch worker step {args.step}', f'不能派发 worker 步骤 {args.step}')
             return 2
-        busy = [row for ctx, row in self.workers.items() if ctx not in self.metrics]
+        busy = self.running()
         if len(busy) >= self.limits['max_parallel_workers']:
             self.say('Parallel worker limit reached', '已达到 worker 并行上限')
             return 3
@@ -282,7 +293,7 @@ class Dispatch:
         if agent != 'claude':
             exclude = {row['account'] for row in busy if row['agent'] == agent}
             current = pick_account._resolve_prefix(args.current or (previous[-1]['account'] if previous else None), accounts)
-            pool = [a for a in accounts if self.settings['use_system_account'] != 'never' or not quota.is_system(a['id'])]
+            pool = self.pool(accounts)
             enabled = self.state['enabled'].get(agent, max((reset_at(a, 'week') - quota.WEEK
                                                          for a in pool if reset_at(a, 'week')), default=0))
             allow_unused = bool(pool) and now_ms() - enabled >= quota.WEEK / len(pool)
@@ -315,12 +326,16 @@ class Dispatch:
         if not ctx:
             raise ValueError('Orca returned no dispatchId')
         workspace = receipt.get('workspace')
-        self.workers[ctx] = dict(row, chain=row.get('chain', ctx), baseline=account, at=now_ms(),
-                                 worktree=f'id:{workspace}' if workspace else row['worktree'])
+        selector = workspace if workspace and workspace.startswith(('id:', 'identity:', 'folder:')) else (
+            f'id:{workspace}' if workspace else row['worktree'])
+        self.workers[ctx] = dict(row, chain=row.get('chain', ctx), baseline=account, at=now_ms(), worktree=selector)
         for key in ('warning', 'next'):
             if receipt.get(key):
                 print(receipt[key])
         return ctx
+
+    def running(self):
+        return [row for ctx, row in self.workers.items() if ctx not in self.metrics]
 
     def resume(self, args):
         row = self.workers.get(args.dispatch)
@@ -330,10 +345,18 @@ class Dispatch:
         ctx, row = next((k, v) for k, v in reversed(self.workers.items()) if v['chain'] == row['chain'])
         if self.limit(row['task'], args.over_limit):
             return 6
+        if row.get('wrong_account'):
+            self.say('The last continuation used the wrong account', '上次退回用了其他账号')
+            return 4
         agent, target = row['agent'], row['account']
         hours = 1 if agent == 'claude' else 4
         if now_ms() - self.metrics.get(ctx, row)['at'] > hours * quota.HOUR:
             self.say(f'Worker has been idle for more than {hours}h', f'worker 已闲置超过 {hours} 小时')
+            return 4
+        busy = self.running()
+        if ctx in self.metrics and (len(busy) >= self.limits['max_parallel_workers'] or
+                                   any(r['agent'] == agent and r['account'] == target for r in busy if agent != 'claude')):
+            self.say('The worker slot or original account is busy', 'worker 名额已满或原账号正在使用')
             return 4
         active, accounts = self.read(agent, target)
         account = account_for(accounts, target)
@@ -360,7 +383,12 @@ class Dispatch:
             self.save()
             print(new_ctx)
         if agent == 'codex':
-            self.verify(self.workers[new_ctx]['worktree'], accounts, target, sent_at)
+            worker = self.workers[new_ctx]
+            actual = self.verify(worker['worktree'], accounts, target, sent_at)
+            if actual and actual != target:
+                worker.update(wrong_account=True, account=actual,
+                              baseline=account_for(accounts, actual) if new_ctx != ctx else None)
+                self.save()
         return 0
 
     def verify(self, selector, accounts, target, sent_at):
@@ -385,6 +413,7 @@ class Dispatch:
                      f'警告：Codex 用了其他账号（{found[:8]}，预期为 {target[:8]}）')
         else:
             self.say(f'Codex account verified ({target[:8]})', f'已核对 Codex 账号（{target[:8]}）')
+        return found
 
     def round(self, args):
         failed, not_run = cases(args.failed), cases(args.not_run)
@@ -417,7 +446,8 @@ class Dispatch:
         plan = (account or before or {}).get('plan')
         estimate = used_5h
         if before and before['short'] is None and used_weekly is not None:
-            estimate = used_weekly * 100 / quota.weekly_coefficient(self.settings, agent, plan)
+            coefficient = quota.weekly_coefficient(self.settings, agent, plan) or quota.DEFAULT_COEFFICIENT
+            estimate = used_weekly * 100 / coefficient
         return {**{key: row.get(key) for key in ('task', 'step', 'size', 'agent', 'model', 'effort', 'chain')},
                 'dispatch': ctx, 'at': now_ms(), 'account': row['account'][:8] if before else None,
                 'outcome': outcome, 'asked': asked, 'used_5h': used_5h, 'used_weekly': used_weekly,
@@ -453,7 +483,9 @@ class Dispatch:
         self.say(f'5h used {recorded["used_5h"]}, weekly used {recorded["used_weekly"]}',
                  f'5 小时用量 {recorded["used_5h"]}，周用量 {recorded["used_weekly"]}')
         completed = len(self.completed())
-        if completed > count and completed % 10 == 0:
+        if completed > max(count, self.state.get('summary_at', 0)) and completed % 10 == 0:
+            self.state['summary_at'] = completed
+            self.save()
             self.say('Run dispatch.py summary', '请运行 dispatch.py summary')
         return 0
 
@@ -478,27 +510,33 @@ class Dispatch:
             asked = sum(r['asked'] for r in rows)
             self.say(f'{root} weekly quota {weekly}, developer interruptions {asked}',
                      f'{root} 周额度 {weekly}，打扰开发者 {asked} 次')
+        first_seen = {}
+        for row in self.rounds:
+            if (root := root_task(row['task'])) in recent:
+                for case in row['failed']:
+                    first_seen.setdefault((root, case), row['step'])
         for steps, en, zh in (({'risk_test', 'script_test', 'ui_test'}, 'Independent test issues', '独立测试发现问题'),
                               ({'integrate'}, 'Post-merge regression issues', '合并后回归发现问题')):
-            found = {(root_task(r['task']), case) for r in self.rounds if r['step'] in steps and
-                     root_task(r['task']) in recent for case in r['failed']}
-            self.say(f'{en}: {len(found)}', f'{zh} {len(found)} 个')
+            found = sum(step in steps for step in first_seen.values())
+            self.say(f'{en}: {found}', f'{zh} {found} 个')
         return 0
 
 
 def log_resets(path, cwd, sent_at):
+    log_cwd = None
     with path.open(encoding='utf-8') as log:
         for line in log:
             try:
                 row = json.loads(line)
                 payload = row.get('payload', {})
-                if row.get('type') == 'session_meta' and Path(payload['cwd']).resolve() != cwd:
-                    return
-                if payload.get('type') == 'token_count' and datetime.fromisoformat(row['timestamp']).timestamp() * 1000 >= sent_at:
+                if row.get('type') in ('session_meta', 'turn_context') and payload.get('cwd'):
+                    log_cwd = Path(payload['cwd']).resolve()
+                if log_cwd == cwd and payload.get('type') == 'token_count' and (
+                        datetime.fromisoformat(row['timestamp']).timestamp() * 1000 >= sent_at):
                     reset = ((payload.get('rate_limits') or {}).get('secondary') or {}).get('resets_at')
                     if isinstance(reset, (int, float)):
                         yield reset * 1000
-            except (KeyError, TypeError, ValueError):
+            except (AttributeError, KeyError, TypeError, ValueError):
                 continue
 
 
@@ -550,7 +588,7 @@ def main():
     try:
         config = tomllib.loads(path.read_text(encoding='utf-8'))
         zh = config.get('language') == 'zh'
-        if args.command == 'start':
+        if args.command in ('start', 'boot'):
             errors, warnings = check_config.check(config, root=path.parent.parent)
             check_config.print_diagnostics(config, errors, warnings)
             if errors:

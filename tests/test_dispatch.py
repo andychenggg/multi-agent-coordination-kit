@@ -179,6 +179,18 @@ class Dispatch(unittest.TestCase):
         path.write_text('\n'.join(failed))
         return self.cli('round', '--task', task, '--step', step, '--failed', str(path), *args, code=code)
 
+    def codex_log(self, reset, cwd=None, name='test'):
+        logs = self.system / 'sessions'
+        logs.mkdir(parents=True, exist_ok=True)
+        at = int(self.clock.read_text()) / 1000 + 1
+        stamp = time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(at))
+        events = [{'type': 'session_meta', 'payload': {'cwd': str(cwd or self.root)}},
+                  {'timestamp': stamp, 'type': 'event_msg', 'payload': {'type': 'token_count',
+                   'rate_limits': {'secondary': {'resets_at': reset // 1000}}}}]
+        log = logs / f'rollout-{name}.jsonl'
+        log.write_text('\n'.join(map(json.dumps, events)))
+        os.utime(log, (at, at))
+
     def test_failed_start_restores_previous_selection(self):
         self.write_state({**self.read_state(), 'fail': True})
         self.assertIn('synthetic dispatch failed', self.cli(*self.start_args('--name', 'new lane'), code=2))
@@ -272,6 +284,8 @@ class Dispatch(unittest.TestCase):
         data = self.read_state()
         pool = data['pool']['codex']
         pool.update({name: self.quota(90, 4, 100) for name in ('system', 'fallback-target', 'broken-account')})
+        data['selected']['antigravity'] = 'gemini-previous'
+        data['pool']['antigravity']['gemini-previous'] = self.quota(25, 5, 10)
         pool['target-account']['session']['usedPercent'] = 0
         for entry in [*pool.values(), *data['pool']['antigravity'].values()]:
             if entry['session']['usedPercent'] in (0, 15):
@@ -294,7 +308,18 @@ class Dispatch(unittest.TestCase):
         self.assertTrue(all(b[-1] - a[-1] >= 15_000 for a, b in zip(calls, calls[1:])))
         self.assertGreaterEqual(calls[5][-1] - calls[4][-1], 120_000)
         self.assertIn('--skip-git-repo-check', calls[0][1])
-        self.assertIn('--print', next(row[1] for row in calls if row[0] == 'agy'))
+        agy = next(row for row in calls if row[0] == 'agy')
+        self.assertEqual(agy[2]['antigravity'], 'gemini-account')
+        self.assertEqual(agy[1], ['--print', 'Reply with only: ok', '--model', 'gemini-helium', '--effort', 'low'])
+
+    def test_boot_respects_system_account_policy(self):
+        data = self.read_state()
+        data['pool']['codex']['system'] = self.quota(90, 3, 100)
+        data['pool']['codex']['system']['session']['resetsAt'] = 'floating'
+        self.write_state(data)
+        self.configure('use_system_account = "last"', 'use_system_account = "never"')
+        self.cli('boot')
+        self.assertFalse(any(row[0] == 'codex' for row in self.commands()))
 
     def test_boot_rolling_share_wakes_unused_accounts(self):
         data = self.read_state()
@@ -325,21 +350,23 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(self.read_state()['selected']['codex'], 'previous-account')
         self.advance(60_000)
         self.finish('ctx_2', 'returned')
-        logs = self.system / 'sessions'
-        logs.mkdir(parents=True)
-        stamp = time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(int(self.clock.read_text()) / 1000 + 1))
-        reset = data['pool']['codex']['previous-account']['weekly']['resetsAt'] // 1000
-        events = [{'type': 'session_meta', 'payload': {'cwd': str(self.root)}},
-                  {'timestamp': stamp, 'type': 'event_msg', 'payload': {'type': 'token_count',
-                   'rate_limits': {'secondary': {'resets_at': reset}}}}]
-        log = logs / 'rollout-test.jsonl'
-        log.write_text('\n'.join(map(json.dumps, events)))
-        os.utime(log, (int(self.clock.read_text()) / 1000 + 1,) * 2)
+        self.codex_log(data['pool']['codex']['previous-account']['weekly']['resetsAt'])
         self.assertIn('wrong account', self.cli(*cmd))
         sends = [row[1] for row in self.commands() if row[1][:2] == ['orchestration', 'send']]
         self.assertEqual([args[args.index('--to') + 1] for args in sends], ['dispatch:ctx_1', 'dispatch:ctx_2'])
+        self.assertIn('wrong account', self.cli(*cmd, code=4))
+
+    def test_return_verifies_matching_worktree_and_rejects_idle_codex(self):
+        self.cli(*self.start_args())
+        self.advance(60_000)
+        self.finish('ctx_1', 'returned')
+        pool = self.read_state()['pool']['codex']
+        self.codex_log(pool['target-account']['weekly']['resetsAt'])
+        self.codex_log(pool['previous-account']['weekly']['resetsAt'], self.root / 'other', 'unrelated')
+        args = ('return', '--dispatch', 'ctx_1', '--body', str(self.spec))
+        self.assertIn('account verified', self.cli(*args))
         self.advance(4 * HOUR + 1)
-        self.assertIn('idle', self.cli(*cmd, code=4))
+        self.assertIn('idle', self.cli(*args, code=4))
 
     def test_return_rejects_insufficient_original_account(self):
         self.cli(*self.start_args())
@@ -365,6 +392,10 @@ class Dispatch(unittest.TestCase):
 
     def test_finish_learns_records_null_at_reset_and_enforces_weekly_ratio(self):
         self.configure('max_task_quota_ratio = 3.0', 'max_task_quota_ratio = 1.0')
+        learning = self.root / 'learning' / 'quota.json'
+        learning.parent.mkdir()
+        learning.write_text(json.dumps({'readings': {}, 'deltas': {}, 'tasks': {},
+                                        'coefficients': {'codex/unknown': 0}}))
         data = self.read_state()
         del data['pool']['codex']['target-account']['session']
         self.write_state(data)
@@ -377,7 +408,7 @@ class Dispatch(unittest.TestCase):
         row = self.metrics()[0]
         self.assertEqual((row['account'], row['used_weekly'], row['used_5h'], row['asked']),
                          ('target-a', 4, None, 2))
-        learned = json.loads((self.root / 'learning' / 'quota.json').read_text())
+        learned = json.loads(learning.read_text())
         self.assertIn([25.0], learned['tasks']['codex/unknown'][str(self.root)].values())
         self.cli(*self.start_args(task='R04-2'), code=6)
         self.cli(*self.start_args('--over-limit', task='R04-2'))
@@ -385,9 +416,32 @@ class Dispatch(unittest.TestCase):
         self.finish('ctx_2', 'abandoned')
         self.assertIsNone(self.metrics()[1]['used_weekly'])
 
+    def test_finish_uses_observed_5h_and_unknowns_never_learn(self):
+        self.configure('max_task_quota_ratio = 3.0', 'max_task_quota_ratio = 1.0')
+        self.cli(*self.start_args())
+        self.advance(60_000)
+        data = self.read_state()
+        quota = data['pool']['codex']['target-account']
+        quota['session']['usedPercent'] += 16
+        self.write_state(data)
+        self.finish()
+        self.assertEqual(self.metrics()[0]['used_5h'], 16)
+        self.cli(*self.start_args(task='R04-2'), code=6)
+        self.cli(*self.start_args('--over-limit', task='R04-2'))
+        self.advance(3 * HOUR)
+        data = self.read_state()
+        quota = data['pool']['codex']['target-account']
+        quota['session'].update(usedPercent=4, resetsAt=int(self.clock.read_text()) + 4 * HOUR)
+        self.write_state(data)
+        self.finish('ctx_2')
+        self.assertIsNone(self.metrics()[1]['used_5h'])
+        learned = json.loads((self.root / 'learning' / 'quota.json').read_text())
+        self.assertEqual(learned['tasks']['codex/unknown'][str(self.root)]['small'], [16])
+
     def test_summary_reports_latest_ten_and_problem_counts(self):
+        self.record_round(['known'], task='R01')
         self.record_round(['counterexample'], task='R01', step='risk_test')
-        self.record_round(['post-merge-failure'], task='R01', step='integrate')
+        self.record_round(['post-merge-failure', 'counterexample', 'known'], task='R01', step='integrate')
         for number in range(1, 11):
             self.cli(*self.start_args(task=f'R{number:02}'))
             self.advance(60_000)
@@ -398,6 +452,11 @@ class Dispatch(unittest.TestCase):
         self.assertIn('Independent test issues: 1', summary)
         self.assertIn('Post-merge regression issues: 1', summary)
         self.assertIn('R01', summary)
+        self.cli(*self.start_args(task='R11'))
+        self.finish('ctx_11')
+        summary = self.cli('summary')
+        self.assertIn('10/10', summary)
+        self.assertNotIn('R01', summary)
 
     def test_dispatch_is_managed(self):
         self.assertEqual(kit.MANAGED['scripts/dispatch.py'], '.coordination/dispatch.py')
