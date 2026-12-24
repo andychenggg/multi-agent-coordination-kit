@@ -1,7 +1,7 @@
 # 单订阅起步配置：一个 Claude 订阅，不需要 Orca。
 # 用别家模型时，把 agent / model / effort 换成自己的即可。
 
-kit_version = "0.2.0"
+kit_version = "0.3.0"
 language = "zh"             # 协调者和开发者沟通、写跟踪表时用的语言：zh | en
 state = "active"            # adopting（交接中）| active（已生效），由 kit.py 维护
 dispatcher = "manual"       # orca：用 Orca 派工 | manual：协调者写好任务书，由开发者开会话
@@ -20,7 +20,7 @@ effort = "medium"
 
 # 步骤按顺序执行，可以增删改。
 #   run    = "coordinator" 由协调者自己做 | "worker" 派给 worker
-#   when   = "always" | "ui"（只在任务涉及界面时执行）
+#   when   = "always" | "ui"（界面改动）| "risk"（高风险任务）
 #   models = 按优先级排列；前 count 个同时开工，其余是后备
 #   count  = 这一步同时用几个模型
 
@@ -51,6 +51,8 @@ when = "always"
 max_parallel_workers = 1
 max_fix_rounds = 2          # 同一模型修同一问题的轮数，超过就换后备模型
 max_models_per_step = 1     # 换过这么多模型仍失败，协调者停下来问开发者
+max_task_fix_rounds = 6     # 整个任务的修复轮数上限
+max_task_quota_ratio = 3.0  # 达到同等大小任务平常用量的这个倍数时暂停
 
 [accounts]
 strategy = "current"        # current：一直用当前账号 | weekly_urgency：优先用最可能浪费周额度的账号（仅 Orca）

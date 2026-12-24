@@ -2,7 +2,7 @@
 # 订阅：Claude Pro ×1，GPT Plus ×14（13 个由 Orca 托管 + 1 个系统本身登录），Google One Pro ×2
 # 思路：GPT 额度最多，承担实现；Claude 只做协调和规划；Gemini 做测试和 UI 互查。
 
-kit_version = "0.2.0"
+kit_version = "0.3.0"
 language = "zh"             # 协调者和开发者沟通、写跟踪表时用的语言：zh | en
 state = "active"            # adopting（交接中）| active（已生效），由 kit.py 维护
 dispatcher = "orca"         # orca：用 Orca 派工 | manual：协调者写好任务书，由开发者开会话
@@ -23,7 +23,7 @@ fallback = { agent = "claude", model = "claude-sonnet-5-6", effort = "medium" }
 
 # 步骤按顺序执行，可以增删改。
 #   run    = "coordinator" 由协调者自己做 | "worker" 派给 worker
-#   when   = "always" | "ui"（只在任务涉及界面时执行）
+#   when   = "always" | "ui"（界面改动）| "risk"（高风险任务）
 #   models = 按优先级排列；前 count 个同时开工，其余是额度耗尽或多轮修不好时的后备
 #   count  = 这一步同时用几个模型
 
@@ -46,7 +46,7 @@ models = [
 
 [[steps]]
 id = "implement"
-does = "写代码和单元测试"
+does = "写代码和单元测试，并运行相关测试"
 run = "worker"
 when = "always"
 count = 1
@@ -54,15 +54,18 @@ models = [
   { agent = "codex", model = "gpt-6.2-sol", effort = "high" },
   { agent = "antigravity", model = "gemini-4-neon", effort = "medium" },
 ]
+# Codex 整体额度偏紧且 Antigravity 有余量时，普通小任务改用此模型。
+small_task_model = { agent = "antigravity", model = "gemini-4-neon", effort = "medium" }
 
 [[steps]]
-id = "script_test"
-does = "跑脚本测试并报告结果，不改业务代码"
+id = "risk_test"
+does = "编写新的反例并报告结果，不改业务代码"
 run = "worker"
-when = "always"
+when = "risk"
 count = 1
 models = [
-  { agent = "antigravity", model = "gemini-4-neon", effort = "medium" },
+  { agent = "antigravity", model = "gemini-4-neon", effort = "high" },
+  { agent = "codex", model = "gpt-6.2-sol", effort = "high" },
 ]
 
 [[steps]]
@@ -87,16 +90,27 @@ when = "always"
 max_parallel_workers = 3
 max_fix_rounds = 2          # 同一模型修同一问题的轮数，超过就换后备模型
 max_models_per_step = 2     # 换过这么多模型仍失败，协调者停下来问开发者
+max_task_fix_rounds = 6     # 整个任务的修复轮数上限
+max_task_quota_ratio = 3.0  # 达到同等大小任务平常用量的这个倍数时暂停
 
 # 选号策略，见 skill 的 references/accounts.zh-CN.md。weekly_urgency 只在 Orca 环境下可用。
 [accounts]
 strategy = "weekly_urgency" # weekly_urgency：优先用最可能浪费周额度的账号 | current：一直用当前账号
 switch_margin = 0.20        # 紧迫度差距在 20% 以内不换号
-weekly_per_5h_window = 10   # 用满一个 5h 窗口约耗多少 % 周额度（估算）
 use_system_account = "last" # 仅 Orca：系统本身登录的账号，last 最后才用 | any 同等对待 | never 不用
+wake_unused_at = 0.80       # 周额度用到此比例后，唤醒尚未启用的账号
+ignore_5h = false           # 改为 true 时，选号只看周额度
+# 用满一个 5h 窗口消耗的周额度比例会自动学习，起始值为 16。
+# 去掉下一行的注释即可固定这个百分比。
+# weekly_per_5h_window = 16
 
-# 各种大小的任务大约要多少 % 的 5h 余量（估算，用实际数据校准）
-[accounts.task_5h_percent]
-small = 15
-medium = 35
-large = 70
+[accounts.warmup]
+codex = { model = "gpt-6-luna", effort = "low" }
+antigravity = { model = "gemini-helium", effort = "low" }
+
+# 三档任务的 5h 用量从 15%、40%、75% 开始自动学习。
+# 去掉表名和要固定的档位前的注释即可写死。
+# [accounts.task_5h_percent]
+# small = 15
+# medium = 40
+# large = 75

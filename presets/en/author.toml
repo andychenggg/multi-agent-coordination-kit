@@ -3,7 +3,7 @@
 # Idea: GPT has the most quota, so it implements. Claude only coordinates and plans.
 # Gemini tests and cross-checks the interface work.
 
-kit_version = "0.2.0"
+kit_version = "0.3.0"
 language = "en"             # language for the developer and the tracker: en | zh
 state = "active"            # adopting (handover in progress) | active; maintained by kit.py
 dispatcher = "orca"         # orca: start workers through Orca | manual: you open each session yourself
@@ -24,7 +24,7 @@ fallback = { agent = "claude", model = "claude-sonnet-5-6", effort = "medium" }
 
 # Steps run in order. Add, change or remove them freely.
 #   run    = "coordinator": the coordinator does it | "worker": given to a worker
-#   when   = "always" | "ui" (only for tasks that change the interface)
+#   when   = "always" | "ui" (interface changes) | "risk" (high-risk tasks)
 #   models = in order of preference; the first `count` start together, the rest are
 #            fallbacks for when quota runs out or repeated fixes fail
 #   count  = how many models work on this step at once
@@ -48,7 +48,7 @@ models = [
 
 [[steps]]
 id = "implement"
-does = "Write the code and unit tests"
+does = "Write the code and unit tests, then run the affected tests"
 run = "worker"
 when = "always"
 count = 1
@@ -56,15 +56,18 @@ models = [
   { agent = "codex", model = "gpt-6.2-sol", effort = "high" },
   { agent = "antigravity", model = "gemini-4-neon", effort = "medium" },
 ]
+# For small tasks when Codex quota is tight and Antigravity has room.
+small_task_model = { agent = "antigravity", model = "gemini-4-neon", effort = "medium" }
 
 [[steps]]
-id = "script_test"
-does = "Run the test scripts and report results, without changing business code"
+id = "risk_test"
+does = "Write new counterexamples and report the results without changing business code"
 run = "worker"
-when = "always"
+when = "risk"
 count = 1
 models = [
-  { agent = "antigravity", model = "gemini-4-neon", effort = "medium" },
+  { agent = "antigravity", model = "gemini-4-neon", effort = "high" },
+  { agent = "codex", model = "gpt-6.2-sol", effort = "high" },
 ]
 
 [[steps]]
@@ -89,16 +92,27 @@ when = "always"
 max_parallel_workers = 3
 max_fix_rounds = 2          # tries per model on the same problem before the fallback takes over
 max_models_per_step = 2     # after this many models fail, the coordinator stops and asks the developer
+max_task_fix_rounds = 6     # total fix rounds across the task
+max_task_quota_ratio = 3.0  # stop at this multiple of typical quota use for this task size
 
 # Account strategy, see references/accounts.md in the skill. weekly_urgency requires Orca.
 [accounts]
 strategy = "weekly_urgency" # weekly_urgency: use the account most likely to waste weekly quota | current: keep the current one
 switch_margin = 0.20        # do not switch for urgency differences up to 20%
-weekly_per_5h_window = 10   # weekly % that one full 5h window uses (estimate)
 use_system_account = "last" # Orca only, the machine's own sign-in: last (when nothing else fits) | any | never
+wake_unused_at = 0.80       # wake unused accounts once this share of weekly quota has been used
+ignore_5h = false           # use true to pick accounts by weekly quota alone
+# The weekly quota cost of a full 5h window is learned automatically from 16.
+# Uncomment to use a fixed percentage instead.
+# weekly_per_5h_window = 16
 
-# 5h quota (%) that each task size needs (estimates; calibrate them with real data)
-[accounts.task_5h_percent]
-small = 15
-medium = 35
-large = 70
+[accounts.warmup]
+codex = { model = "gpt-6-luna", effort = "low" }
+antigravity = { model = "gemini-helium", effort = "low" }
+
+# Task sizes start at 15%, 40% and 75% of 5h quota and are learned automatically.
+# Uncomment the table and the sizes you want to fix.
+# [accounts.task_5h_percent]
+# small = 15
+# medium = 40
+# large = 75
