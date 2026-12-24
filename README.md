@@ -68,7 +68,8 @@ The [full example](docs/example/README.md) has the messages, the timings and wha
 |---|---|
 | `.coordination/config.toml` | Your steps, models and limits. [All settings](references/config.md) |
 | `.coordination/COORDINATOR.md`, `WORKER.md` | The rules for each role |
-| `.coordination/build-lock.sh`, `pick_account.py`, `NOTICE` | Runs heavy builds one at a time; picks an account (Orca only); license notice |
+| `.coordination/dispatch.py`, `pick_account.py`, `quota.py` | Start and continue workers, pick accounts, learn quota use (Orca only) |
+| `.coordination/usage.py`, `check_config.py`, `build-lock.sh`, `NOTICE` | Tells a worker when to hand over; checks the settings; runs heavy builds one at a time; license notice |
 | `AGENTS.md`, `CLAUDE.md` | A short block that points every session to the rules. Your own text stays |
 | `docs/TRACKER.md`, `docs/handoffs/` | Task status and worker reports |
 

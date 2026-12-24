@@ -39,6 +39,7 @@ MANAGED = {
     "scripts/dispatch.py": ".coordination/dispatch.py",
     "scripts/pick_account.py": ".coordination/pick_account.py",
     "scripts/quota.py": ".coordination/quota.py",
+    "scripts/usage.py": ".coordination/usage.py",
     "NOTICE": ".coordination/NOTICE",
 }
 INVENTORY_TITLES = {
