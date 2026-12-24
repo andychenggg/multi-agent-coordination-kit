@@ -264,6 +264,7 @@ class Dispatch(unittest.TestCase):
         start = switched[1][1]
         self.assertIn('--environment', start)
         self.assertIn('local', start)
+        self.assertEqual(start[start.index('--timeout-ms') + 1], '180000')
         self.assertIn('new-child', start)
         self.assertIn(str(self.spec), start)
 
@@ -286,6 +287,12 @@ class Dispatch(unittest.TestCase):
         starts = [row for row in self.commands() if row[1][:2] == ['orchestration', 'worker-start']]
         self.assertEqual([row[2]['codex'] for row in starts], ['target-account', 'spare-account'])
         self.assertEqual(self.read_state()['selected']['codex'], 'previous-account')
+
+    def test_occupied_account_reports_outstanding_dispatch(self):
+        self.cli(*self.start_args('--risk'))
+        output = self.cli(*self.start_args('--risk', task='R05'), code=3)
+        self.assertIn('finish', output)
+        self.assertIn('ctx_1', output)
 
     def test_concurrent_dispatches_share_the_selection_lock(self):
         data = self.read_state()
@@ -496,7 +503,7 @@ class Dispatch(unittest.TestCase):
         self.record_round(['failure'])
         reset = self.now + 2 * DAY
         self.codex_usage([(self.now - 1000, 0, 0, 0), (self.now + 1000, 13, 8, 40),
-                          (self.now + 2000, 32, 11, 75)], reset)
+                          (self.now + 2000, 32, 11, 75), (self.now + 2500, None, None, 75)], reset)
         self.codex_usage([(self.now + 1000, 0, 0, 0), (self.now + 2000, 80, 80, 0)], reset,
                          self.root / 'unrelated', 'wrong-tree')
         self.advance(3000)
@@ -559,8 +566,8 @@ class Dispatch(unittest.TestCase):
                          ('target-a', 4, None, 2))
         learned = json.loads(learning.read_text())
         self.assertIn([25.0], learned['tasks']['codex/unknown'][str(self.root)].values())
-        self.cli(*self.start_args(task='R04-2'), code=6)
-        self.cli(*self.start_args('--over-limit', task='R04-2'))
+        self.cli(*self.start_args(), code=6)
+        self.cli(*self.start_args('--over-limit'))
         self.advance(3 * DAY)
         self.finish('ctx_2', 'abandoned')
         self.assertIsNone(self.metrics()[1]['used_weekly'])
@@ -575,8 +582,8 @@ class Dispatch(unittest.TestCase):
         self.write_state(data)
         self.finish()
         self.assertEqual(self.metrics()[0]['used_5h'], 16)
-        self.cli(*self.start_args(task='R04-2'), code=6)
-        self.cli(*self.start_args('--over-limit', task='R04-2'))
+        self.cli(*self.start_args(), code=6)
+        self.cli(*self.start_args('--over-limit'))
         self.advance(3 * HOUR)
         data = self.read_state()
         quota = data['pool']['codex']['target-account']
@@ -592,7 +599,8 @@ class Dispatch(unittest.TestCase):
         self.record_round(['counterexample'], task='R01', step='risk_test')
         self.record_round(['post-merge-failure', 'counterexample', 'known'], task='R01', step='integrate')
         for number in range(1, 11):
-            self.cli(*self.start_args(task=f'R{number:02}'))
+            model = ('--next-model',) if number == 10 else ()
+            self.cli(*self.start_args(*model, task=f'R{number:02}'))
             self.advance(60_000)
             output = self.finish(f'ctx_{number}', 'passed', '--asked', '1')
         self.assertIn('summary', output)
@@ -600,7 +608,8 @@ class Dispatch(unittest.TestCase):
         self.assertIn('9/10', summary)
         self.assertIn('Independent test issues: 1', summary)
         self.assertIn('Post-merge regression issues: 1', summary)
-        self.assertIn('gpt-6.2-sol 9/10', summary)
+        self.assertIn('gpt-6.2-sol 8/9', summary)
+        self.assertIn('gemini-4-neon 1/1', summary)
         self.assertIn('R01', summary)
         self.cli(*self.start_args(task='R11'))
         self.finish('ctx_11')
@@ -610,3 +619,6 @@ class Dispatch(unittest.TestCase):
 
     def test_dispatch_is_managed(self):
         self.assertEqual(kit.MANAGED['scripts/dispatch.py'], '.coordination/dispatch.py')
+
+    def test_dispatch_stays_within_line_budget(self):
+        self.assertLessEqual(len((KIT / 'scripts/dispatch.py').read_text().splitlines()), 680)
