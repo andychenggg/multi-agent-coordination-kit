@@ -94,29 +94,26 @@ class Installation(unittest.TestCase):
         self.run_command("git", "-c", "user.name=Test", "-c", "user.email=test@example.test",
                          "commit", "-q", "--allow-empty", "-m", "init")
 
-    def run_command(self, *args):
-        run = subprocess.run(args, cwd=self.root, env=self.env, capture_output=True, text=True)
+    def run_command(self, *args, cwd=None):
+        run = subprocess.run(args, cwd=cwd or self.root, env=self.env, capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
         return run.stdout
 
     def test_init_and_check_install_both_presets(self):
-        for name, language in (("author", "en"), ("solo", "zh")):
-            with self.subTest(preset=name, language=language):
-                project = self.root / name
-                self.run_command("git", "init", "-q", str(project))
-                previous_root = self.root
-                self.root = project
-                try:
+        for name in ("author", "solo"):
+            for language in kit.LANGUAGES:
+                with self.subTest(preset=name, language=language):
+                    project = self.root / f"{name}-{language}"
+                    self.run_command("git", "init", "-q", str(project))
                     self.run_command("git", "-c", "user.name=Test", "-c", "user.email=test@example.test",
-                                     "commit", "-q", "--allow-empty", "-m", "init")
+                                     "commit", "-q", "--allow-empty", "-m", "init", cwd=project)
                     script = KIT / "scripts/kit.py"
-                    self.run_command(sys.executable, script, "init", "--preset", name, "--lang", language)
-                    self.run_command(sys.executable, script, "check")
-                    self.run_command(sys.executable, ".coordination/check_config.py")
+                    self.run_command(sys.executable, script, "init", "--preset", name, "--lang", language,
+                                     cwd=project)
+                    self.run_command(sys.executable, script, "check", cwd=project)
+                    self.run_command(sys.executable, ".coordination/check_config.py", cwd=project)
                     self.run_command("git", "check-ignore", ".coordination/metrics.jsonl",
-                                     ".coordination/workers.json", ".coordination/usage.lock")
-                finally:
-                    self.root = previous_root
+                                     ".coordination/workers.json", ".coordination/usage.lock", cwd=project)
 
     def test_kit_check_prints_warnings_and_succeeds(self):
         script = KIT / "scripts/kit.py"
@@ -124,6 +121,115 @@ class Installation(unittest.TestCase):
         path = self.root / ".coordination/config.toml"
         path.write_text("unexpected = true\n" + path.read_text(encoding="utf-8"), encoding="utf-8")
         self.assertIn("warning", self.run_command(sys.executable, script, "check"))
+
+    def upgrade(self, config):
+        path = self.root / ".coordination/config.toml"
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(config.encode("utf-8"))
+        script = KIT / "scripts/kit.py"
+        out = self.run_command(sys.executable, script, "upgrade")
+        self.run_command(sys.executable, script, "check")
+        self.run_command(sys.executable, ".coordination/check_config.py")
+        return out, path.read_bytes().decode("utf-8")
+
+    def test_upgrade_real_020_author_config(self):
+        config = """# An existing 0.2.0 project
+kit_version = "0.2.0" # managed by kit.py
+language = "en"
+state = "active"
+dispatcher = "orca"
+
+[project]
+integration_branch = "main"
+tracker = "docs/old-tracker.md"
+handoffs = "docs/handoffs"
+worktree_root = "~/worktrees/old-project"
+
+[coordinator]
+agent = "claude"
+model = "claude-opus-5-6"
+
+[[steps]]
+id = "implement"
+does = '''
+[accounts.task_5h_percent]
+weekly_per_5h_window = 10
+This is literal task text.
+'''
+run = "worker"
+models = [{ agent = "codex", model = "gpt-6.2-sol" }]
+
+[limits]
+max_parallel_workers = 3
+max_fix_rounds = 2
+max_models_per_step = 2
+
+[accounts]
+strategy = "weekly_urgency"
+  weekly_per_5h_window = 10   # Old weekly quota estimate.
+use_system_account = "last"
+
+# Keep this note near the account settings.
+[accounts.task_5h_percent]
+small = 15
+# The estimate tracks typical tasks.
+medium = 35
+large = 70
+
+# Keep this note near warmup.
+[accounts.warmup]
+codex = { model = "gpt-6-luna", effort = "low" }
+"""
+        expected = config.replace('kit_version = "0.2.0"', 'kit_version = "0.3.0"').replace(
+            "  weekly_per_5h_window = 10   #", "  #").replace(
+            "\n[accounts.task_5h_percent]\nsmall = 15\n", "\n").replace(
+            "medium = 35\nlarge = 70\n", "")
+        out, migrated = self.upgrade(config.replace("\n", "\r\n"))
+        self.assertEqual(migrated, expected.replace("\n", "\r\n"))
+        for key in ("weekly_per_5h_window", "task_5h_percent"):
+            self.assertEqual(sum(key in line and "learn" in line for line in out.splitlines()), 1)
+        repeated, same = self.upgrade(migrated)
+        self.assertEqual(same, migrated)
+        self.assertNotIn("learn", repeated)
+
+    def test_upgrade_preserves_custom_and_partial_settings(self):
+        base = (KIT / "presets/en/solo.toml").read_text(encoding="utf-8").replace("0.3.0", "0.2.0")
+        for weekly, percentages in ((11, {"small": 15, "medium": 35, "large": 71}),
+                                    (16, {"small": 15, "medium": 35})):
+            with self.subTest(weekly=weekly, percentages=percentages):
+                config = base + f"weekly_per_5h_window = {weekly} # Work estimate\n"
+                config += "[accounts.task_5h_percent]\n"
+                config += "".join(f"{size} = {value} # Estimate\n" for size, value in percentages.items())
+                out, migrated = self.upgrade(config)
+                self.assertEqual(migrated, config.replace("0.2.0", "0.3.0"))
+                self.assertNotIn("learn", out)
+
+    def test_upgrade_accepts_quoted_keys_and_inline_defaults(self):
+        base = (KIT / "presets/zh/solo.toml").read_text(encoding="utf-8")
+        base = base[:base.index("[accounts]")].replace("0.3.0", "0.2.0")
+        legacy = """'accounts' = { strategy = "current", "weekly_per_5h_window" = 1e1, task_5h_percent = { small = 15.0, medium = 35, large = 70 }, ignore_5h = false } # 保留
+
+"""
+        # Top-level assignments must precede any table.
+        first_table = base.index("[project]")
+        config = base[:first_table] + legacy + base[first_table:]
+        out, migrated = self.upgrade(config)
+        self.assertEqual(migrated, config.replace("0.2.0", "0.3.0").replace(
+            '"weekly_per_5h_window" = 1e1, task_5h_percent = { small = 15.0, medium = 35, large = 70 }, ',
+            ""))
+        self.assertIn("自动学习", out)
+
+    def test_upgrade_leaves_pinned_weekly_value_and_removes_dotted_task_defaults(self):
+        base = (KIT / "presets/en/solo.toml").read_text(encoding="utf-8").replace("0.3.0", "0.2.0")
+        config = base + """'weekly_per_5h_window' = 16
+task_5h_percent . 'small' = 15
+task_5h_percent . 'medium' = 35 # Estimate
+task_5h_percent . 'large' = 70"""
+        out, migrated = self.upgrade(config)
+        self.assertEqual(migrated, base.replace("0.2.0", "0.3.0")
+                         + "'weekly_per_5h_window' = 16\n# Estimate\n")
+        self.assertIn("task_5h_percent", out)
+        self.assertNotIn("weekly_per_5h_window", out)
 
 
 class PickAccount(unittest.TestCase):

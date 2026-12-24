@@ -48,7 +48,7 @@ models = [
 
 [[steps]]
 id = "implement"
-does = "Write the code and unit tests"
+does = "Write the code and unit tests, then run the affected tests"
 run = "worker"
 when = "always"
 count = 1

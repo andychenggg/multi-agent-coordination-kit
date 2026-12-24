@@ -46,7 +46,7 @@ models = [
 
 [[steps]]
 id = "implement"
-does = "写代码和单元测试"
+does = "写代码和单元测试，并运行相关测试"
 run = "worker"
 when = "always"
 count = 1

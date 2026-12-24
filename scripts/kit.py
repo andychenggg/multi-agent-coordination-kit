@@ -77,14 +77,19 @@ def integration_branch():
     return git("branch", "--show-current") or sys.exit("Check out the integration branch first.")
 
 
-def load_config(root):
+def read_config(root):
     path = root / ".coordination/config.toml"
     if not path.exists():
         sys.exit("No .coordination/config.toml here. Run init or adopt first.")
     try:
-        return tomllib.loads(path.read_text(encoding="utf-8"))
-    except tomllib.TOMLDecodeError as error:
+        source = path.read_bytes().decode("utf-8")
+        return source, tomllib.loads(source)
+    except (OSError, ValueError, RecursionError) as error:
         sys.exit(f".coordination/config.toml is not valid TOML: {error}")
+
+
+def load_config(root):
+    return read_config(root)[1]
 
 
 def set_top_level(root, key, value):
@@ -248,12 +253,140 @@ def cmd_activate(root, args):
     report(root)
 
 
+# Match complete strings and comments before looking for the punctuation that
+# separates statements, keys and inline table entries. The source is already parsed.
+TOML_TOKEN = re.compile(
+    r'"""(?:\\[\s\S]|[^"\\]|"(?!\"\"))*"{3,5}'
+    r"|'''[\s\S]*?'{3,5}"
+    r'|"(?:\\.|[^"\\])*"'
+    r"|'[^']*'"
+    r"""|#[^\r\n]*|\r?\n|[{}\[\]=,.]|[^\s{}\[\]=,.#'"]+"""
+)
+
+
+def toml_statements(source):
+    start, depth, tokens = 0, 0, []
+    for token in TOML_TOKEN.finditer(source):
+        value = token[0]
+        if value.startswith("#"):
+            continue
+        if value.endswith("\n"):
+            if depth == 0:
+                if tokens:
+                    yield start, token.end(), tokens
+                start, tokens = token.end(), []
+            continue
+        depth += (value in ("[", "{")) - (value in ("]", "}"))
+        tokens.append(token)
+    if tokens:
+        yield start, len(source), tokens
+
+
+def toml_key(tokens):
+    return tuple(next(iter(tomllib.loads(f"{token[0]} = 0"))) if token[0][0] in "\"'" else token[0]
+                 for token in tokens[::2])
+
+
+def toml_inline_entries(tokens):
+    start, depth = 1, 0
+    for index in range(1, len(tokens) - 1):
+        value = tokens[index][0]
+        if value == "," and depth == 0:
+            yield tokens[start:index]
+            start = index + 1
+        depth += (value in ("[", "{")) - (value in ("]", "}"))
+    if start < len(tokens) - 1:
+        yield tokens[start:-1]
+
+
+def assignment(tokens, table):
+    equals = next(index for index, token in enumerate(tokens) if token[0] == "=")
+    return table + toml_key(tokens[:equals]), tokens[equals + 1:]
+
+
+def update_inline(tokens, table, target):
+    """Yield deletion spans, including the separators for removed entries."""
+    removed_start = last_kept_end = None
+    for entry in toml_inline_entries(tokens):
+        path, value = assignment(entry, table)
+        if path[:len(target)] == target:
+            if removed_start is None:
+                removed_start = entry[0].start()
+            continue
+        if removed_start is not None:
+            yield removed_start, entry[0].start(), ""
+            removed_start = None
+        last_kept_end = entry[-1].end()
+        if target[:len(path)] == path and value[0][0] == "{":
+            yield from update_inline(value, path, target)
+    if removed_start is not None:
+        start = last_kept_end if last_kept_end is not None else removed_start
+        yield start, tokens[-2].end(), ""
+
+
+def remove_statement(source, start, end, tokens):
+    trailing = source[tokens[-1].end():end]
+    comment = trailing.find("#")
+    replacement = source[start:tokens[0].start()] + trailing[comment:] if comment >= 0 else ""
+    return start, end, replacement
+
+
+def config_edits(source, target, replacement=None):
+    table = ()
+    for start, end, tokens in toml_statements(source):
+        if tokens[0][0] == "[":
+            offset = 2 if tokens[1][0] == "[" else 1
+            table = toml_key(tokens[offset:-offset])
+            if replacement is None and table[:len(target)] == target:
+                yield remove_statement(source, start, end, tokens)
+            continue
+        path, value = assignment(tokens, table)
+        if replacement is not None:
+            if path == target:
+                yield value[0].start(), value[-1].end(), replacement
+        elif path[:len(target)] == target:
+            yield remove_statement(source, start, end, tokens)
+        elif target[:len(path)] == path and value[0][0] == "{":
+            yield from update_inline(value, path, target)
+
+
+def update_config_source(source, target, replacement=None):
+    edits = sorted(config_edits(source, target, replacement), reverse=True)
+    for start, end, text in edits:
+        source = source[:start] + text + source[end:]
+    return source
+
+
+def migrate_config(root, source, config):
+    accounts = config.get("accounts")
+    zh = config.get("language") == "zh"
+    original = source
+    notices = []
+    if config.get("kit_version") != VERSION:
+        source = update_config_source(source, ("kit_version",), f'"{VERSION}"')
+    if isinstance(accounts, dict):
+        if accounts.get("weekly_per_5h_window") == 10:
+            source = update_config_source(source, ("accounts", "weekly_per_5h_window"))
+            notices.append("已移除旧默认值 accounts.weekly_per_5h_window = 10，改用自动学习。" if zh
+                           else "Removed the old accounts.weekly_per_5h_window default of 10 to enable "
+                           "automatic learning.")
+        if accounts.get("task_5h_percent") == {"small": 15, "medium": 35, "large": 70}:
+            source = update_config_source(source, ("accounts", "task_5h_percent"))
+            notices.append("已移除旧默认表 accounts.task_5h_percent（15/35/70），改用自动学习。" if zh
+                           else "Removed the old accounts.task_5h_percent defaults of 15/35/70 to enable "
+                           "automatic learning.")
+    if source != original:
+        (root / ".coordination/config.toml").write_bytes(source.encode("utf-8"))
+        for notice in notices:
+            print(notice)
+
+
 def cmd_upgrade(root, args):
-    config = load_config(root)
+    source, config = read_config(root)
     copy_managed(root)
     if config.get("state") == "active":
         install_rules(root)
-    set_top_level(root, "kit_version", VERSION)
+    migrate_config(root, source, config)
     report(root)
 
 

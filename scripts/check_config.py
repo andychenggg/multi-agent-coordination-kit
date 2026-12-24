@@ -48,7 +48,7 @@ class Diagnostics:
     def bad(self, field, value, en, zh):
         current_en, current_zh = shown(value)
         self.errors.append(f"`{field}` 当前为 {current_zh}，应{zh}。" if self.zh
-                           else f"`{field}` is {current_en}, but expected {en}.")
+                           else f"`{field}` is {current_en}. The expected setting is {en}.")
 
     def warn(self, en, zh):
         self.warnings.append(zh if self.zh else en)
@@ -111,10 +111,10 @@ def check_project(config, diagnostics, root):
     project = diagnostics.table("project", value, keys)
     if type(value) is not dict:
         return
-    for key in keys:
+    for key in keys[:-1]:
         diagnostics.text(f"project.{key}", project.get(key, MISSING))
-    worktree = project.get("worktree_root")
-    if type(worktree) is not str or not worktree.strip() or "\0" in worktree:
+    worktree = diagnostics.text("project.worktree_root", project.get("worktree_root", MISSING))
+    if worktree is None:
         return
     try:
         root = Path.cwd() if root is None else Path(root).resolve()
@@ -268,8 +268,9 @@ def check_steps(config, diagnostics, limits, dispatcher):
             continue
         name = step.get("id", MISSING)
         if not safe_name(name):
-            diagnostics.bad(f"{path}.id", name, "a safe filename using letters, digits, underscores, "
-                            "hyphens or interior dots", "填写由字母、数字、下划线、连字符或中间的点组成的安全文件名")
+            diagnostics.bad(f"{path}.id", name, "a non-reserved filename of at most 255 bytes, "
+                            "using letters, digits, underscores, hyphens or interior dots",
+                            "填写不超过 255 字节的非保留文件名，可用字母、数字、下划线、连字符或中间的点")
             name = None
         elif name in ids:
             diagnostics.bad(f"{path}.id", name, "a unique step ID", "填写唯一的步骤 ID")
@@ -333,7 +334,7 @@ def main():
     try:
         with path.open("rb") as file:
             config = tomllib.load(file)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         print(f"error: Could not read {path.name} as TOML: {error}")
         return 1
     errors, warnings = check(config, root=path.parent.parent)
