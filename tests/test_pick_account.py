@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -100,3 +101,134 @@ class QuotaReading(unittest.TestCase):
         import kit
 
         self.assertEqual(kit.MANAGED["scripts/quota.py"], ".coordination/quota.py")
+
+
+class QuotaLearning(unittest.TestCase):
+    def setUp(self):
+        import quota
+
+        self.quota = quota
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, {"COORDINATION_KIT_HOME": str(self.home)}))
+        self.config = self.home / ".coordination/config.toml"
+        self.config.parent.mkdir()
+        self.project = str(self.home)
+        self.state = self.home / "quota.json"
+
+    def observe(self, short, week, *, name="fixture-a-full-id", agent="codex", plan="plus",
+                time=NOW, short_reset=NOW + 3 * HOUR, week_reset=NOW + 2 * DAY):
+        limits = account(name, 100 - week, 2, 100 - short)["rateLimits"]
+        limits.update(updatedAt=time, planType=plan, email="fixture@example.test", token="fixture-secret")
+        limits["session"]["resetsAt"] = short_reset
+        limits["weekly"]["resetsAt"] = week_reset
+        if agent == "codex":
+            result = reading(name, limits)
+        else:
+            result = {agent: {"activeAccountId": name}, "rateLimits": {
+                "antigravityAccounts": [{"accountId": name, "rateLimits": limits}]}}
+        return self.quota.observe(result, time)
+
+    def coefficient(self, agent="codex", plan="plus"):
+        return self.quota.weekly_coefficient(self.quota.load_settings(self.config), agent, plan)
+
+    def percentages(self, agent="codex", plan="plus"):
+        return self.quota.task_percentages(self.quota.load_settings(self.config), agent, plan)
+
+    def test_coefficient_uses_sums_and_applies_first_estimate_inside_margin(self):
+        self.observe(0, 0)
+        self.observe(40, 3, time=NOW + 60_000)
+        self.observe(99, 14, time=NOW + 120_000)
+        self.assertEqual(self.coefficient(), 16)
+        changes = self.observe(100, 15, time=NOW + 180_000)
+        self.assertEqual(self.coefficient(), 15)
+        self.assertEqual(len(changes), 1)
+        self.assertIn("codex/plus", changes[0])
+        stored = self.state.read_text(encoding="utf-8")
+        self.assertIn("fixture-", stored)
+        for private in ("fixture-a-full-id", "fixture@example.test", "fixture-secret"):
+            self.assertNotIn(private, stored)
+
+    def test_requires_both_resets_to_match_and_keeps_product_plans_separate(self):
+        self.observe(0, 0)
+        self.observe(100, 30, time=NOW + 60_000, short_reset=NOW + 4 * HOUR)
+        self.observe(0, 0, time=NOW + 120_000, short_reset=NOW + 4 * HOUR)
+        self.observe(100, 30, time=NOW + 180_000, short_reset=NOW + 4 * HOUR,
+                     week_reset=NOW + 3 * DAY)
+        self.assertEqual(self.coefficient(), 16)
+        for agent, plan, weekly in (("codex", "pro", 10), ("antigravity", "plus", 25)):
+            self.observe(0, 0, agent=agent, plan=plan)
+            self.observe(100, weekly, agent=agent, plan=plan, time=NOW + 60_000,
+                         short_reset=NOW + 3 * HOUR + 120_000,
+                         week_reset=NOW + 2 * DAY - 120_000)
+        self.assertEqual(self.coefficient("codex", "pro"), 10)
+        self.assertEqual(self.coefficient("antigravity"), 25)
+        self.assertEqual(self.coefficient(), 16)
+
+    def test_coefficient_changes_beyond_twenty_percent_and_evicts_old_deltas(self):
+        def sample(number, weekly):
+            kwargs = {"name": f"sample{number:02}-full-id"}
+            self.observe(0, 0, time=NOW + number * 120_000, **kwargs)
+            return self.observe(100, weekly, time=NOW + number * 120_000 + 60_000, **kwargs)
+
+        sample(0, 20)
+        self.assertEqual(sample(1, 28), [])  # 24 is exactly 20% above 20.
+        self.assertEqual(self.coefficient(), 20)
+        changes = sample(2, 32)
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(self.coefficient(), 30)  # Only 28 and 32 are recent.
+        self.config.write_text("[accounts]\nweekly_per_5h_window = 9\n", encoding="utf-8")
+        self.assertEqual(self.coefficient(), 9)
+
+    def test_task_p75_prefers_project_then_combines_projects_then_uses_defaults(self):
+        record = self.quota.record_task
+        for value in range(21, 30):
+            record("codex", "plus", "small", value, self.project)
+        self.assertEqual(self.percentages()["small"], 15)
+        record("codex", "plus", "small", 30, "another-project")
+        self.assertEqual(self.percentages()["small"], 28)
+        for _ in range(10):
+            record("codex", "plus", "small", 39, "another-project")
+        self.assertEqual(self.percentages()["small"], 39)
+        record("codex", "plus", "small", 12, self.project)
+        self.assertEqual(self.percentages()["small"], 27)
+        self.assertEqual(self.percentages("codex", "pro"), {"small": 15, "medium": 40, "large": 75})
+        self.assertEqual(self.percentages("antigravity")["small"], 15)
+
+    def test_task_percentages_order_and_cap_while_respecting_fixed_sizes(self):
+        for _ in range(10):
+            self.quota.record_task("codex", "plus", "small", 110, self.project)
+            self.quota.record_task("codex", "plus", "large", 10, self.project)
+        self.assertEqual(self.percentages(), {"small": 40, "medium": 40, "large": 40})
+        for _ in range(30):
+            self.quota.record_task("codex", "plus", "large", 120, self.project)
+        self.assertEqual(self.percentages()["large"], 100)
+        self.config.write_text('language = "zh"\n[accounts.task_5h_percent]\nmedium = 45\n',
+                               encoding="utf-8")
+        self.assertEqual(self.percentages(), {"small": 45, "medium": 45, "large": 100})
+        self.assertEqual(self.quota.load_settings(self.config)["language"], "zh")
+
+    def test_corruption_is_backed_up_and_concurrent_writes_are_retained(self):
+        for content in ("broken JSON", '{"tasks": []}'):
+            self.state.write_text(content, encoding="utf-8")
+            self.assertEqual(self.coefficient(), 16)
+        backups = list(self.home.glob("quota.json.corrupt-*"))
+        self.assertCountEqual([path.read_text() for path in backups], ["broken JSON", '{"tasks": []}'])
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            outcomes = [pool.submit(self.quota.record_task, "codex", "plus", "medium", 48, self.project)
+                        for _ in range(10)]
+            for outcome in outcomes:
+                outcome.result()
+        self.assertEqual(self.percentages()["medium"], 48)
+
+    def test_fixed_zero_use_reset_is_detected_as_started(self):
+        self.observe(0, 0, short_reset=NOW + 5 * HOUR, week_reset=NOW + 7 * DAY)
+        later = NOW + 120_000
+        self.observe(0, 0, time=later, short_reset=NOW + 5 * HOUR, week_reset=later + 7 * DAY)
+        limits = account("fixture-a-full-id", 100, 7, 100)["rateLimits"]
+        limits.update(updatedAt=later, planType="plus")
+        limits["session"]["resetsAt"] = NOW + 5 * HOUR
+        limits["weekly"]["resetsAt"] = later + 7 * DAY
+        _, accounts = self.quota.read_accounts(reading("fixture-a-full-id", limits), "codex", later,
+                                              self.quota.load_settings(self.config))
+        self.assertTrue(accounts[0]["short"][2])
+        self.assertFalse(accounts[0]["week"][2])
