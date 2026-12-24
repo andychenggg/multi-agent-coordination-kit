@@ -136,6 +136,11 @@ class QuotaLearning(unittest.TestCase):
     def percentages(self, agent="codex", plan="plus"):
         return self.quota.task_percentages(self.quota.load_settings(self.config), agent, plan)
 
+    def usage_share(self, result, now=NOW, agent="codex"):
+        settings = self.quota.load_settings(self.config)
+        _, accounts = self.quota.read_accounts(result, agent, now, settings)
+        return self.quota.weekly_usage_share(agent, accounts, now, settings)
+
     def test_coefficient_uses_sums_and_applies_first_estimate_inside_margin(self):
         self.observe(0, 0)
         self.observe(40, 3, time=NOW + 60_000)
@@ -217,6 +222,93 @@ class QuotaLearning(unittest.TestCase):
                                encoding="utf-8")
         self.assertEqual(self.percentages(), {"small": 45, "medium": 45, "large": 100})
         self.assertEqual(self.quota.load_settings(self.config)["language"], "zh")
+
+    def test_each_project_and_size_keeps_only_its_latest_thirty_samples(self):
+        record = self.quota.record_task
+        for _ in range(30):
+            record("codex", "plus", "medium", 70, self.project)
+        for _ in range(23):
+            record("codex", "plus", "medium", 20, self.project)
+        record("codex", "plus", "small", 9, self.project)
+        record("codex", "plus", "medium", 31, "another-project")
+        self.assertEqual(self.percentages()["medium"], 20)
+        tasks = json.loads(self.state.read_text())["tasks"]["codex/plus"]
+        self.assertEqual(tasks[str(self.home.resolve())], {"medium": [70] * 7 + [20] * 23, "small": [9]})
+        self.assertEqual(tasks["another-project"]["medium"], [31])
+
+    def test_legacy_state_keeps_learned_values_and_uses_recent_task_samples(self):
+        old_state = {"readings": {}, "deltas": {}, "coefficients": {"codex/plus": 22},
+                     "tasks": {"codex/plus": {str(self.home.resolve()): {"medium": [70] * 30 + [20] * 30}}}}
+        self.state.write_text(json.dumps(old_state), encoding="utf-8")
+        self.assertEqual(self.coefficient(), 22)
+        self.assertEqual(self.percentages()["medium"], 20)
+        limits = account("fixture-a-full-id", 24, 2, 80)["rateLimits"]
+        self.assertEqual(self.usage_share(reading("fixture-a-full-id", limits)), 0.76)
+        self.observe(20, 76)
+        self.assertEqual(self.coefficient(), 22)
+        self.assertEqual(list(self.home.glob("quota.json.corrupt-*")), [])
+
+    def test_weekly_usage_counts_past_5h_resets_and_into_a_new_week(self):
+        name = "fixture-a-full-id"
+        reset = NOW + 12 * HOUR
+        self.observe(70, 20, week_reset=reset)
+        self.observe(10, 65, week_reset=reset, short_reset=NOW + 6 * HOUR,
+                     time=NOW + HOUR, plan="pro")
+        later = reset + HOUR
+        for _ in range(2):
+            self.observe(5, 7, week_reset=reset + 7 * DAY, short_reset=later + 3 * HOUR, time=later)
+        limits = account(name, 93, 7, 95)["rateLimits"]
+        limits["updatedAt"] = later
+        limits["weekly"]["resetsAt"] = reset + 7 * DAY
+        result = reading(name, limits, [account("unused", 100, 7, 100)])
+        result["codex"]["systemDefault"]["hasAuth"] = False
+        self.assertEqual(self.usage_share(result, later), 0.26)
+        result["rateLimits"]["codex"] = None
+        self.assertEqual(self.usage_share(result, later), 0.26)
+
+    def test_weekly_usage_counts_a_new_window_that_starts_before_the_old_reset(self):
+        name = "fixture-a-full-id"
+        self.observe(10, 20)
+        self.observe(40, 50, time=NOW + HOUR)
+        later = NOW + 2 * HOUR
+        self.observe(2, 8, time=later, week_reset=later + 7 * DAY)
+        limits = account(name, 92, 7, 98)["rateLimits"]
+        limits["updatedAt"] = later
+        limits["weekly"]["resetsAt"] = later + 7 * DAY
+        result = reading(name, limits)
+        result["codex"]["systemDefault"]["hasAuth"] = False
+        self.assertEqual(self.usage_share(result, later), 0.38)
+
+    def test_weekly_usage_uses_exact_seven_day_cutoff_and_prunes_after_eight(self):
+        name = "fixture-a-full-id"
+        reset = NOW + 6 * DAY
+        self.observe(0, 20, week_reset=reset)
+        self.observe(0, 50, week_reset=reset, time=NOW + HOUR)
+        self.observe(0, 10, week_reset=reset + 7 * DAY, time=reset + HOUR)
+        end = NOW + 7 * DAY + 2 * HOUR
+        self.observe(0, 25, week_reset=reset + 7 * DAY, time=end)
+        limits = account(name, 40, 4, 100)["rateLimits"]
+        limits["updatedAt"] = end
+        limits["weekly"]["resetsAt"] = reset + 7 * DAY
+        result = reading(name, limits)
+        result["codex"]["systemDefault"]["hasAuth"] = False
+        self.assertEqual(self.usage_share(result, end), 0.25)
+        self.quota.observe({}, NOW + 8 * DAY + 2 * HOUR)
+        days = json.loads(self.state.read_text())["weekly_usage"]["codex"]["fixture-"]["days"]
+        self.assertEqual(sum(points for entries in days.values() for _, points in entries), 25)
+
+    def test_weekly_usage_falls_back_to_current_mean_and_distinguishes_missing(self):
+        name = "fixture-a-full-id"
+        self.observe(5, 75)
+        self.observe(10, 80, time=NOW + HOUR)
+        self.observe(20, 99, agent="antigravity", time=NOW + HOUR)
+        current = account(name, 20, 2, 90)["rateLimits"]
+        current["updatedAt"] = NOW + HOUR
+        result = reading(name, current, [account("spare", 100, 7, 100)], [{"id": "missing"}])
+        result["codex"]["systemDefault"]["hasAuth"] = False
+        self.assertEqual(self.usage_share(result, NOW + HOUR), 0.40)
+        self.assertIsNone(self.usage_share(reading("unseen"), NOW + HOUR))
+        self.assertIsNone(self.usage_share({}, NOW + HOUR, agent="antigravity"))
 
     def test_corruption_is_backed_up_and_concurrent_writes_are_retained(self):
         for content in ("broken JSON", '{"tasks": []}'):
@@ -332,10 +424,13 @@ class PickAccount(unittest.TestCase):
         self.assertEqual(self.pick(accounts, "--exclude", "started", "--exclude", "system")[1]["account"], "unused")
         self.assertEqual(self.pick(accounts, "--allow-unused")[1]["account"], "unused")
 
-    def test_started_system_goes_before_unused_when_it_is_the_only_started_option(self):
-        accounts = [account("unused", 100, 7, 100)]
-        self.assertEqual(self.pick(accounts)[1]["account"], "system")
+    def test_unused_managed_account_goes_before_started_system_with_last_policy(self):
+        accounts = [account("unused", 100, 7, 100), account("ineligible", 80, 1, 0)]
+        self.assertEqual(self.pick(accounts)[1]["account"], "unused")
+        self.assertEqual(self.pick(accounts, "--exclude", "unused")[1]["account"], "system")
         self.assertEqual(self.pick(accounts, "--allow-unused")[1]["account"], "unused")
+        self.config.write_text("[accounts]\nuse_system_account = 'any'\n", encoding="utf-8")
+        self.assertEqual(self.pick(accounts)[1]["account"], "system")
 
     def test_close_accounts_sort_by_weekly_reset_then_id_for_all_sizes(self):
         accounts = [account("Z", 80, 4, 100), account("B", 38, 2, 95), account("A", 38, 2, 80)]
