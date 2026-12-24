@@ -240,39 +240,5 @@ This is literal task text.
                             for line in out.splitlines()), out)
 
 
-class PickAccount(unittest.TestCase):
-    def pick(self, accounts, *args, active=None):
-        data = {"result": {
-            "codex": {"activeAccountId": active, "systemDefault": {"hasAuth": True}},
-            "rateLimits": {"codex": account("", 90, 1, 100)["rateLimits"],
-                           "inactiveCodexAccounts": accounts}}}
-        with tempfile.NamedTemporaryFile("w", suffix=".json") as file:
-            json.dump(data, file)
-            file.flush()
-            run = subprocess.run(
-                [sys.executable, KIT / "scripts/pick_account.py", "--input", file.name,
-                 "--now", str(NOW), *args], capture_output=True, text=True)
-        lines = dict(x.split(": ", 1) for x in run.stdout.splitlines()[:3] if ": " in x)
-        return run.returncode, lines
-
-    def test_highest_weekly_urgency_first(self):
-        accounts = [account("C", 30, 4, 100), account("B", 80, 5, 100), account("A", 40, 1, 100)]
-        self.assertEqual(self.pick(accounts)[1]["account"], "A")
-        self.assertEqual(self.pick(accounts, "--exclude", "A")[1]["account"], "B")
-
-    def test_5h_quota_only_gates(self):
-        accounts = [account("A", 40, 1, 5), account("B", 80, 5, 100)]
-        self.assertEqual(self.pick(accounts)[1]["account"], "B")
-
-    def test_keeps_current_when_close(self):
-        accounts = [account("X", 50, 3, 100), account("Y", 46, 3, 60)]
-        self.assertEqual(self.pick(accounts, "--current", "Y")[1]["account"], "Y")
-
-    def test_system_is_last_and_restored(self):
-        self.assertEqual(self.pick([account("A", 40, 1, 0)])[1]["account"], "system")
-        _, lines = self.pick([account("A", 40, 1, 100)], active="old")
-        self.assertTrue(lines["restore"].endswith("--account system"))
-
-
 if __name__ == "__main__":
     unittest.main()

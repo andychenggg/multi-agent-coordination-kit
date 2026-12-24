@@ -37,6 +37,7 @@ MANAGED = {
     "assets/coordination.gitignore": ".coordination/.gitignore",
     "scripts/check_config.py": ".coordination/check_config.py",
     "scripts/pick_account.py": ".coordination/pick_account.py",
+    "scripts/quota.py": ".coordination/quota.py",
     "NOTICE": ".coordination/NOTICE",
 }
 INVENTORY_TITLES = {
