@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0 (unreleased)
+
+Upgrade with `python3 KIT/scripts/kit.py upgrade`. Your steps and models stay as they are; compare them with the new presets if you want the shorter flow.
+
+- **Shorter flow**: tasks without interface changes go plan → implement → integrate. Independent tests run only for high-risk tasks (`when = "risk"`) and must write new counterexamples.
+- **`dispatch.py`** starts and continues workers through Orca. It picks the model and account, puts your account selection back, and stops tasks that go in circles or use too much quota. `boot` starts the 5h windows when work begins.
+- **Continued workers stay on their account.** Before, returned work silently moved to whichever account was selected.
+- **Learned estimates**: the weekly cost of a 5h window and the quota per task size come from real use. The old fixed value of 10 was too low; on ChatGPT Plus we measured about 16.
+- **Account picking**: ties go to the account whose week resets first, unstarted accounts no longer jump the queue, accounts without a 5h window work, and `system` is recognised in every state.
+- **Config check** rejects wrong values with a readable message, warns about misspelled keys, and runs before every dispatch.
+- **Handoffs** now say what to run next. `usage.py` tells a worker when to hand over.
+- Each dispatch is recorded locally in `.coordination/metrics.jsonl`, with a summary every 10 tasks.
+
 ## 0.2.0 (2026-12-23)
 
 First public release.

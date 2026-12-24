@@ -15,10 +15,10 @@ Claude Pro ×1、GPT Plus ×14（13 个由 Orca 托管，另有 1 个是系统�
 | 协调、规划、合并 | Opus 5.6 medium | Sonnet 5.6 medium |
 | UI 设计（涉及界面时） | GPT 6.3 Astra high | Gemini Neon high |
 | 实现 | GPT 6.2 Sol high | Gemini Neon medium |
-| 脚本测试 | Gemini Neon medium | 无 |
+| 独立测试（仅高风险任务） | Gemini Neon high | GPT 6.2 Sol high |
 | UI 测试（涉及界面时） | Gemini Neon high | GPT 6.3 Astra high |
 
-这里 GPT 额度最多，所以负责实现；Claude 额度最少，只做协调和规划；界面由一家模型设计、另一家测试。
+这里 GPT 额度最多，所以负责实现；Claude 额度最少，只做协调和规划；界面由一家模型设计、另一家测试。GPT 额度整体偏紧、Gemini 有余量时，普通小任务改由 Gemini Neon medium 实现。
 
 ## 选账号
 
@@ -26,7 +26,9 @@ Claude Pro ×1、GPT Plus ×14（13 个由 Orca 托管，另有 1 个是系统�
 
 - 周额度决定用哪个账号，5h 额度只决定它现在能不能用。
 - 换号只发生在任务之间。
-- 系统本身登录的 `system` 账号最后才用，每次启动 worker 后把选择恢复成 `system`。
+- 系统本身登录的 `system` 账号最后才用。每次启动或续用 worker 后，恢复成之前选中的账号。
+- 开工时先开机，让各账号的 5h 窗口提前计时。
+- 额度估算自动学习，不用手工校准。
 
 公式和例子见 [references/accounts.zh-CN.md](../references/accounts.zh-CN.md)。
 
