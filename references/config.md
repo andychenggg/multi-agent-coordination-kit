@@ -54,10 +54,10 @@ models = [{ agent = "codex", model = "gpt-6.3-astra", effort = "high" }]
 | `[project]` | Integration branch, tracker and handoff paths, and where worktrees go. Keep `worktree_root` outside the repository and outside synced folders |
 | `limits.max_parallel_workers` | Workers running at once, over all steps |
 | `limits.max_fix_rounds` | Tries per model on the same problem |
-| `limits.max_models_per_step` | Models tried before the coordinator stops and asks the developer |
+| `limits.max_models_per_step` | Models tried per task and step before the coordinator stops and asks the developer |
 | `limits.max_task_fix_rounds` | Fix rounds for the whole task. New steps and subtasks do not reset it. Default 6 |
-| `limits.max_task_quota_ratio` | Stop and ask once a task has used this many times the usual quota for its size. Default 3.0 |
-| `accounts.strategy` | `weekly_urgency` (Orca only) or `current`, see [accounts.md](accounts.md) |
+| `limits.max_task_quota_ratio` | Stop and ask once the steps of a task use, on average, more than this many times the usual quota for their size. Default 3.0 |
+| `accounts.strategy` | `weekly_urgency` (Orca only) picks an account for every worker, `current` always uses the selected one. See [accounts.md](accounts.md) |
 | `accounts.switch_margin` | Urgency differences up to this share count as equal |
 | `accounts.weekly_per_5h_window` | Weekly percent that one full 5h window uses. Learned when omitted, starting at 16. A number fixes it |
 | `accounts.use_system_account` | Orca only. The machine's own sign-in, as opposed to accounts managed by Orca. `last`: only when no managed account fits; `any`: like the others; `never` |

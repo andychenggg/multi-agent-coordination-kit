@@ -49,10 +49,10 @@ models = [{ agent = "codex", model = "gpt-6.3-astra", effort = "high" }]
 | `[project]` | 集成分支、跟踪表和交接文件的路径，以及 worktree 放在哪里。`worktree_root` 要在仓库和同步目录之外 |
 | `limits.max_parallel_workers` | 所有步骤加起来，最多同时运行几个 worker |
 | `limits.max_fix_rounds` | 同一个模型修同一个问题最多几轮 |
-| `limits.max_models_per_step` | 换过几个模型仍失败，协调者就停下来问开发者 |
+| `limits.max_models_per_step` | 同一任务的同一步，换过几个模型仍失败，协调者就停下来问开发者 |
 | `limits.max_task_fix_rounds` | 整个任务最多修几轮，换步骤或拆子任务不重新计数。默认 6 |
-| `limits.max_task_quota_ratio` | 累计用量达到同等大小任务平常用量的几倍时停下来问。默认 3.0 |
-| `accounts.strategy` | `weekly_urgency`（仅 Orca）或 `current`，见 [accounts.zh-CN.md](accounts.zh-CN.md) |
+| `limits.max_task_quota_ratio` | 一个任务各步骤的用量，平均超过同等大小任务平常用量的几倍时停下来问。默认 3.0 |
+| `accounts.strategy` | `weekly_urgency`（仅 Orca）：每次派工都选号；`current`：始终用当前选中的账号。见 [accounts.zh-CN.md](accounts.zh-CN.md) |
 | `accounts.switch_margin` | 紧迫度差距在这个比例以内视为相同 |
 | `accounts.weekly_per_5h_window` | 用满一个 5h 窗口约耗多少 % 周额度。省略时自动学习，从 16 开始；写了数字就固定用它 |
 | `accounts.use_system_account` | 仅 Orca。系统本身登录的账号，区别于 Orca 托管的账号。`last`：没有托管账号可用时才用；`any`：和其他账号同等对待；`never`：不用 |

@@ -54,6 +54,7 @@ picks the model and account, puts the previous account selection back and keeps 
 | Work begins | `boot` |
 | Start a worker | `start --task R04 --step implement --size medium --spec <file> --name <worktree>`; add `--risk` for a high-risk task |
 | A later step in the same worktree | `start … --worktree <selector>` |
+| The step's next model, as a fallback or for `count` above 1 | `start … --next-model`, in its own worktree while another model is still working |
 | Return work to the same worker | `return --dispatch <id> --body <file>` |
 | Compare a round with earlier ones | `round --task R04 --step implement --failed <file>` |
 | A worker has reported | `finish --dispatch <id> --outcome <outcome>` |
@@ -63,9 +64,10 @@ takes several minutes; run it in the background. `start` prints the dispatch ID 
 worktree selector. Run `finish` for every report, or its slot and account stay taken.
 
 Exit codes: 2 fix what the message names (config, quota reading or a failed start; it says
-whether a worker may already be running). 3 no account fits: use the step's next
-model, or wait for the reset it prints. 4 the worker cannot be continued: start a new one
-with the handoff. 6 the task reached its limit: ask the developer.
+whether a worker may already be running). 3 no account fits or no worker slot is free: finish
+reported work, use the step's next model, or wait for the reset it prints. 4 the worker cannot be continued: start a new one
+with the handoff. 5 `round` found no progress: start the next model.
+6 a limit was reached or no model is left: ask the developer.
 
 A worker is continued only for the same task, step, model and account. A new step, model or
 account always gets a new session.
@@ -83,7 +85,7 @@ open items of the acceptance checklist.
 | One test fixed, another fails | Progress only if the other one could not run before. If it passed before, it is a regression: no progress |
 | The same commit passes on a rerun, or the environment failed | Fix the environment. Not a round |
 | Criteria contradict each other, or the scope must grow | Back to planning. Update the tracker first |
-| `max_models_per_step`, `max_task_fix_rounds` or `max_task_quota_ratio` reached | Stop. Give the developer the evidence, your diagnosis and the options. New steps and subtasks do not reset the count |
+| `max_models_per_step`, `max_task_fix_rounds` or `max_task_quota_ratio` reached | Stop. Give the developer the evidence, your diagnosis and the options. New steps and subtasks do not reset the two task limits |
 | Reported done without evidence | Return it once and name what is missing. If it is still missing, run the check yourself |
 | Quota ran out midway | Not a round. Start a new worker on another account from the last commit and the handoff. Do not ask; mention it in the next report |
 | No sign of life for 15 minutes | Check the worker's state, then ask it. Silence does not prove that it stopped: never start a second writer before that is confirmed |
