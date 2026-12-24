@@ -1,4 +1,5 @@
 """Synthetic Orca quota fixtures. Run with: python3 -m unittest discover tests."""
+import io
 import json
 import os
 import subprocess
@@ -6,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -232,3 +234,181 @@ class QuotaLearning(unittest.TestCase):
                                               self.quota.load_settings(self.config))
         self.assertTrue(accounts[0]["short"][2])
         self.assertFalse(accounts[0]["week"][2])
+
+
+class PickAccount(unittest.TestCase):
+    def setUp(self):
+        self.project = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.config = self.project / ".coordination/config.toml"
+        self.config.parent.mkdir()
+        self.env = {**os.environ, "COORDINATION_KIT_HOME": str(self.project / "learning"),
+                    "ORCA_CLI_COMMAND": str(self.project / "no-real-orca")}
+
+    def run_picker(self, result, *args, now=NOW):
+        path = self.project / "input.json"
+        path.write_text(json.dumps({"result": result}), encoding="utf-8")
+        return subprocess.run([sys.executable, KIT / "scripts/pick_account.py", "--input", str(path),
+                               "--now", str(now), *args], cwd=self.project, env=self.env,
+                              capture_output=True, text=True)
+
+    def pick(self, accounts, *args, active=None):
+        result = reading(active, account("", 90, 1, 100)["rateLimits"], accounts)
+        run = self.run_picker(result, *args)
+        lines = dict(x.split(": ", 1) for x in run.stdout.splitlines()[:3] if ": " in x)
+        return run.returncode, lines
+
+    def test_highest_weekly_urgency_first(self):
+        accounts = [account("C", 30, 4, 100), account("B", 80, 5, 100), account("A", 40, 1, 100)]
+        self.assertEqual(self.pick(accounts)[1]["account"], "A")
+        self.assertEqual(self.pick(accounts, "--exclude", "A")[1]["account"], "B")
+
+    def test_5h_quota_only_gates(self):
+        accounts = [account("A", 40, 1, 5), account("B", 80, 5, 100)]
+        self.assertEqual(self.pick(accounts)[1]["account"], "B")
+
+    def test_keeps_current_when_close(self):
+        accounts = [account("X", 50, 3, 100), account("Y", 46, 3, 60)]
+        self.assertEqual(self.pick(accounts, "--current", "Y")[1]["account"], "Y")
+
+    def test_system_is_last_and_restore_uses_the_previous_account(self):
+        self.assertEqual(self.pick([account("A", 40, 1, 0)])[1]["account"], "system")
+        _, lines = self.pick([account("A", 40, 1, 100)], active="old")
+        self.assertTrue(lines["restore"].endswith("--account old"))
+
+    def test_week_only_admission_uses_starting_coefficient(self):
+        self.config.write_text("[accounts]\nweekly_per_5h_window = 50\nuse_system_account = 'never'\n")
+        passes, fails = account("passes", 7, 1, 0), account("fails", 6, 0.2, 0)
+        for entry in (passes, fails):
+            del entry["rateLimits"]["session"]
+        self.assertEqual(self.pick([passes, fails], "--size", "medium")[1]["account"], "passes")
+        self.assertEqual(self.pick([fails], "--size", "medium")[0], 3)
+
+    def test_ignore_5h_checks_weekly_cost_but_ignores_the_5h_balance(self):
+        self.config.write_text("[accounts]\nignore_5h = true\nweekly_per_5h_window = 20\n")
+        accounts = [account("fits", 8, 0.2, 0), account("below-weekly-cost", 7, 0.1, 100)]
+        self.assertEqual(self.pick(accounts)[1]["account"], "fits")
+
+    def test_picker_uses_learned_estimates_for_the_accounts_plan(self):
+        import quota
+
+        first = account("fixture-learned", 95, 2, 100)["rateLimits"]
+        second = account("fixture-learned", 65, 2, 0)["rateLimits"]
+        first["planType"] = second["planType"] = "plus"
+        second["updatedAt"] = NOW + 60_000
+        with patch.dict(os.environ, self.env):
+            quota.observe(reading("fixture-learned", first), NOW)
+            quota.observe(reading("fixture-learned", second), NOW + 60_000)
+            for _ in range(10):
+                quota.record_task("codex", "plus", "small", 30, self.project)
+        plus = account("preferred", 8, 0.5, 100)
+        plus["rateLimits"]["planType"] = "plus"
+        pro = account("fallback", 8, 1, 100)
+        pro["rateLimits"]["planType"] = "pro"
+        self.assertEqual(self.pick([plus, pro], "--size", "small")[1]["account"], "fallback")
+
+    def test_unused_is_fallback_unless_explicitly_allowed(self):
+        accounts = [account("started", 35, 4, 100), account("unused", 100, 7, 100)]
+        self.assertEqual(self.pick(accounts)[1]["account"], "started")
+        self.assertEqual(self.pick(accounts, "--exclude", "started")[1]["account"], "unused")
+        self.assertEqual(self.pick(accounts, "--allow-unused")[1]["account"], "unused")
+
+    def test_close_accounts_sort_by_weekly_reset_then_id_for_all_sizes(self):
+        accounts = [account("Z", 80, 4, 100), account("B", 38, 2, 95), account("A", 38, 2, 80)]
+        for size in ("small", "medium", "large"):
+            self.assertEqual(self.pick(accounts, "--size", size)[1]["account"], "A")
+        self.assertEqual(self.pick(accounts, "--current", "Z")[1]["account"], "Z")
+
+    def test_switch_margin_includes_accounts_twenty_percent_below_the_best(self):
+        accounts = [account("best", 70, 4, 100), account("within-margin", 28, 2, 100)]
+        self.assertEqual(self.pick(accounts)[1]["account"], "within-margin")
+
+    def test_reset_credit_priority_and_both_reminder_thresholds(self):
+        other = account("other", 80, 1, 100)
+        low_week = account("lowweek", 10, 6, 100)
+        low_week["rateLimits"]["rateLimitResetCredits"] = {"availableCount": 1, "nextExpiresAt": NOW + DAY}
+        run = self.run_picker(reading("other", other["rateLimits"], [low_week]))
+        self.assertTrue(run.stdout.startswith("account: lowweek\n"))
+        self.assertIn("90% of weekly quota used", run.stdout)
+        self.assertNotIn("expires within 24h", run.stdout)
+        low_week["rateLimits"]["weekly"]["usedPercent"] = 89
+        low_week["rateLimits"]["rateLimitResetCredits"]["nextExpiresAt"] = NOW + DAY - 1
+        run = self.run_picker(reading("other", other["rateLimits"], [low_week]))
+        self.assertIn("expires within 24h", run.stdout)
+        self.assertNotIn("90% of weekly quota used", run.stdout)
+        low_week["rateLimits"]["weekly"]["usedPercent"] = 99
+        self.assertEqual(self.run_picker(reading("other", other["rateLimits"], [low_week])).stdout
+                         .splitlines()[0], "account: other")
+
+    def test_synthetic_system_id_respects_policy_and_selects_the_orca_alias(self):
+        system = account("codex-system-fixture", 99, 0.5, 100)
+        system["rateLimits"]["rateLimitResetCredits"] = {"availableCount": 1}
+        ordinary = account("managed", 80, 3, 100)
+        result = reading("managed", ordinary["rateLimits"], [system])
+        run = self.run_picker(result)
+        self.assertTrue(run.stdout.startswith("account: managed\n"))
+        run = self.run_picker(result, "--exclude", "managed")
+        self.assertEqual(run.stdout.splitlines()[:3], ["account: codex-system-fixture",
+                         "select:  orca account select --agent codex --account system",
+                         "restore: orca account select --agent codex --account managed"])
+        self.config.write_text("[accounts]\nuse_system_account = 'never'\n")
+        self.assertEqual(self.run_picker(result, "--exclude", "managed").returncode, 3)
+        self.config.write_text("[accounts]\nuse_system_account = 'any'\n")
+        self.assertTrue(self.run_picker(result).stdout.startswith("account: codex-system-fixture\n"))
+        self.assertEqual(self.run_picker(result, "--exclude", "system").stdout.splitlines()[0], "account: managed")
+
+    def test_missing_quota_is_shown_in_list_and_selection(self):
+        active = account("active", 90, 1, 75)
+        result = reading("active", active["rateLimits"], roster=[{"id": "missing-account"}])
+        for args in ((), ("--list",)):
+            run = self.run_picker(result, *args)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("missing-    no quota data", run.stdout)
+
+    def test_stale_reads_are_retried_once_and_the_best_available_read_is_used(self):
+        import pick_account
+
+        stale = account("active", 90, 1, 75)["rateLimits"]
+        stale["updatedAt"] = NOW - 30 * 60_000 - 1
+        fresh = account("active", 80, 1, 70)["rateLimits"]
+        original = reading("active", stale)
+        for retry, remains_stale in ((reading("active", fresh), False), (original, True),
+                                     (reading("active"), True), (ValueError("offline"), True)):
+            output = io.StringIO()
+            with (patch.dict(os.environ, self.env), patch.object(sys, "argv", ["picker", "--now", str(NOW)]),
+                  patch("quota.load_settings", side_effect=lambda: self.load_settings_for_cli()),
+                  patch("quota.load_result", side_effect=[original, retry]) as load,
+                  redirect_stdout(output)):
+                pick_account.main()
+            self.assertEqual(load.call_count, 2)
+            self.assertEqual("stale" in output.getvalue(), remains_stale)
+            self.assertTrue(output.getvalue().startswith("account: active\n"))
+
+    def load_settings_for_cli(self):
+        return {"language": "en", "use_system_account": "last"}
+
+    def test_list_and_pick_warn_when_the_whole_pool_is_projected_to_run_out(self):
+        start_a, start_b = account("A", 50, 3, 100), account("B", 55, 3, 100)
+        start_b["rateLimits"]["session"] = None
+        first = reading("A", start_a["rateLimits"], [start_b])
+        self.assertNotIn("projected to run out", self.run_picker(first, "--list").stdout)
+        end_a, end_b = account("A", 25, 3, 100), account("B", 20, 3, 100)
+        end_b["rateLimits"]["session"] = None
+        later = NOW + HOUR
+        for entry in (end_a, end_b):
+            entry["rateLimits"]["updatedAt"] = later
+        second = reading("A", end_a["rateLimits"], [end_b])
+        for args in ((), ("--list",)):
+            run = self.run_picker(second, *args, now=later)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("projected to run out in 1.0h", run.stdout)
+        unknown = reading("A", end_a["rateLimits"], [end_b], [{"id": "missing"}])
+        self.assertNotIn("projected to run out", self.run_picker(unknown, now=later).stdout)
+
+    def test_configured_language_localizes_status_and_bad_config_exits_two(self):
+        self.config.write_text('language = "zh"\n', encoding="utf-8")
+        result = reading("old", account("old", 80, 5, 80)["rateLimits"], roster=[{"id": "missing"}])
+        self.assertIn("缺少额度读数", self.run_picker(result, "--list").stdout)
+        self.config.write_text("[accounts]\nignore_5h = 5\n", encoding="utf-8")
+        run = self.run_picker(result)
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("ignore_5h", run.stderr)

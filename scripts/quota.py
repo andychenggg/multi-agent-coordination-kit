@@ -367,6 +367,18 @@ def _window(raw, updated_at, now_ms, history, index):
     return 100 - used, resets_at - now_ms, True
 
 
+def _weekly_rate(history, data, now_ms):
+    latest = data.get("updatedAt")
+    week = _sample_window(data.get("weekly"))
+    if latest is None or not week or not now_ms - DAY <= latest <= now_ms:
+        return None
+    for at, _, previous in history:
+        if now_ms - DAY <= at < latest and _comparable(previous, week, latest):
+            increase = week[0] - previous[0]
+            return increase / (latest - at) if increase > 0 else None
+    return None
+
+
 def read_accounts(result, agent, now_ms, settings):
     selected, raw_accounts = _raw_accounts(result, agent)
     accounts = []
@@ -380,11 +392,16 @@ def read_accounts(result, agent, now_ms, settings):
         time_left = week[1] / (data["weekly"]["windowMinutes"] * MINUTE) * 100 if week else None
         age = (now_ms - updated_at) / MINUTE if updated_at is not None else None
         credits = data.get("rateLimitResetCredits") or {}
+        wasting = False
+        if week and short and not settings.get("ignore_5h"):
+            windows = week[1] / (data["session"]["windowMinutes"] * MINUTE)
+            wasting = week[0] > windows * weekly_coefficient(settings, agent, plan)
         accounts.append({
             "id": account_id, "agent": agent, "plan": plan, "short": short, "week": week,
             "updated_at": updated_at, "week_time_left_percent": time_left,
             "urgency": week[0] / time_left if week else None,
             "age_min": age, "stale": age is not None and age > 30, "missing": week is None,
+            "wasting": wasting, "weekly_rate": _weekly_rate(history, data, now_ms),
             "resets": {"availableCount": credits.get("availableCount") or 0,
                        "nextExpiresAt": credits.get("nextExpiresAt")},
         })
@@ -396,3 +413,17 @@ def pool_urgency(accounts):
     known = [account for account in accounts if account["week"] is not None]
     time_left = sum(account["week_time_left_percent"] for account in known)
     return sum(account["week"][0] for account in known) / time_left if time_left else 0
+
+
+def pool_exhaustion_time(accounts, now_ms):
+    """Project when every account will be empty before any weekly reset, if known."""
+    empty_at = now_ms
+    resets = []
+    for account in accounts:
+        week, rate = account["week"], account["weekly_rate"]
+        if week is None or not week[2] or (week[0] > 0 and not rate):
+            return None
+        if week[0] > 0:
+            empty_at = max(empty_at, account["updated_at"] + week[0] / rate)
+        resets.append(now_ms + week[1])
+    return empty_at if resets and empty_at < min(resets) else None
