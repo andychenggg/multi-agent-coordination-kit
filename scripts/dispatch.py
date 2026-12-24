@@ -84,6 +84,7 @@ class Dispatch:
         self.zh = config.get('language') == 'zh'
         self.limits = config['limits']
         self.settings = quota.load_settings(path)
+        self.keep_current = self.settings.get('strategy') == 'current'
         self.state_path = path.with_name('workers.json')
         self.metrics_path = path.with_name('metrics.jsonl')
         self.state = (json.loads(self.state_path.read_text()) if self.state_path.exists() else
@@ -121,11 +122,15 @@ class Dispatch:
             account['read_at'] = at
         return quota.selection_id(active), accounts
 
-    def pool(self, accounts):
+    def pool(self, active, accounts):
+        if self.keep_current:
+            return [a for a in accounts if quota.selection_id(a['id']) == active]
         return [a for a in accounts if self.settings['use_system_account'] != 'never' or not quota.is_system(a['id'])]
 
     def read(self, agent, target=None):
         active, accounts = self.accounts(agent, self.sample())
+        if self.keep_current and target is None:
+            target = active
         relevant = accounts if target is None else [account_for(accounts, target)]
         if not relevant or any(a is None or a['missing'] or a['stale'] for a in relevant):
             try:
@@ -208,7 +213,7 @@ class Dispatch:
                 if not (model := warmup.get(agent)):
                     continue
                 active, accounts = self.accounts(agent, sample)
-                pool = self.pool(accounts)
+                pool = self.pool(active, accounts)
                 share = quota.weekly_usage_share(agent, pool, sample[1], self.settings)
                 for a in pool:
                     target = quota.selection_id(a['id'])
@@ -263,6 +268,8 @@ class Dispatch:
     def warm_batch(self, pending):
         next_unused, sent = 0, {}
         for (agent, target), (model, active, account) in pending.items():
+            if self.keep_current and target != active:
+                continue
             if not account['week'][2]:
                 if (delay := next_unused - now_ms()) > 0:
                     sleep(delay / 1000)
@@ -277,6 +284,15 @@ class Dispatch:
 
     def need(self, agent, account, size):
         return quota.task_percentages(self.settings, agent, (account or {}).get('plan'))[size]
+
+    def fits(self, agent, account, size):
+        if account and account['week'] is not None:
+            return pick_account.usable(account, self.need(agent, account, size), self.settings)
+        if not self.keep_current:
+            return False
+        short = account['short'] if account else None
+        return short is None or self.settings['ignore_5h'] or (
+            short[0] > 0 and short[0] >= self.need(agent, account, size))
 
     def limit(self, task, step, override, extra=None):
         if override:
@@ -306,7 +322,7 @@ class Dispatch:
         small = step.get('small_task_model')
         if args.size == 'small' and not args.risk and small and small['agent'] != primary['agent']:
             first, alternative = (self.read(m['agent']) for m in (primary, small))
-            if quota.pool_urgency(self.pool(first[1])) < 1 <= quota.pool_urgency(self.pool(alternative[1])):
+            if quota.pool_urgency(self.pool(*first)) < 1 <= quota.pool_urgency(self.pool(*alternative)):
                 return small, alternative
             return primary, first
         return primary, None
@@ -333,25 +349,30 @@ class Dispatch:
         account = account_for(accounts, active)
         unsupported = self.unsupported_models.get(agent, {}).get(model['model'], {})
         exclude = {target for target, at in unsupported.items() if now_ms() - at < quota.WEEK}
-        if agent == 'claude' and active in exclude:
-            self.say('The Claude account does not support the selected model', 'Claude 账号不支持所选模型')
+        if active in exclude and (self.keep_current or agent == 'claude'):
+            name = 'Claude' if agent == 'claude' else agent
+            self.say(f'The {name} account does not support the selected model', f'{name} 账号不支持所选模型')
             return 3
-        if agent != 'claude':
+        occupied = {}
+        if not self.keep_current and agent != 'claude':
             occupied = {ctx: row['account'] for ctx, row in busy.items() if row['agent'] == agent}
             exclude.update(occupied.values())
             current = pick_account._resolve_prefix(args.current or (previous[-1]['account'] if previous else None), accounts)
-            pool = self.pool(accounts)
+            pool = self.pool(active, accounts)
             enabled = self.state['enabled'].get(agent, max((reset_at(a, 'week') - quota.WEEK
                                                          for a in pool if reset_at(a, 'week')), default=0))
             allow_unused = bool(pool) and now_ms() - enabled >= quota.WEEK / len(pool)
             account = pick_account.pick(accounts, args.size, current, exclude, self.settings, allow_unused)
-            if account is None:
-                self.say(f'No {agent} account fits a {args.size} task', f'没有 {agent} 账号适合 {args.size} 任务')
-                if occupied:
-                    self.finish_notice(occupied)
-                if (wait := pick_account._next_wait(accounts, args.size, exclude, self.settings)) is not None:
-                    self.say(f'Next 5h reset in {wait / quota.HOUR:.1f}h', f'下次 5 小时重置还有 {wait / quota.HOUR:.1f} 小时')
-                return 3
+        fits = self.fits(agent, account, args.size) if self.keep_current else agent == 'claude' or account is not None
+        if not fits:
+            self.say(f'No {agent} account fits a {args.size} task', f'没有 {agent} 账号适合 {args.size} 任务')
+            if occupied:
+                self.finish_notice(occupied)
+            candidates = self.pool(active, accounts) if self.keep_current else accounts
+            if (wait := pick_account._next_wait(candidates, args.size, exclude, self.settings)) is not None:
+                self.say(f'Next 5h reset in {wait / quota.HOUR:.1f}h', f'下次 5 小时重置还有 {wait / quota.HOUR:.1f} 小时')
+            return 3
+        if account is not None and agent != 'claude':
             pick_account._credit_notice(account, now_ms(), self.zh)
         target = quota.selection_id(account['id']) if account else active
         worktree = args.worktree or 'new-child'
@@ -367,7 +388,7 @@ class Dispatch:
             selector = f'name:{args.name}' if args.name else worktree
             ctx = self.new_dispatch(receipt, account, dict(model, task=args.task, step=args.step, size=args.size,
                                                            account=target, worktree=selector, started=started, risk=args.risk))
-            if agent != 'claude' and not account['week'][2]:
+            if agent != 'claude' and account and account['week'] and not account['week'][2]:
                 self.state['enabled'][agent] = now_ms()
             self.save()
             print(ctx, self.workers[ctx]['worktree'], sep='\n')
@@ -404,13 +425,14 @@ class Dispatch:
             return 4
         busy = self.running()
         blocked = busy if len(busy) >= self.limits['max_parallel_workers'] else [
-            key for key, r in busy.items() if agent != 'claude' and (r['agent'], r['account']) == (agent, target)]
+            key for key, r in busy.items()
+            if not self.keep_current and agent != 'claude' and (r['agent'], r['account']) == (agent, target)]
         if ctx in self.metrics and blocked:
             self.finish_notice(blocked)
             return 4
         active, accounts = self.read(agent, target)
         account = account_for(accounts, target)
-        if not account or not pick_account.usable(account, self.need(agent, account, 'small'), self.settings):
+        if not self.fits(agent, account, 'small'):
             self.say('Original account has insufficient or missing quota', '原账号额度不足或缺少读数')
             return 4
         prior = None if ctx in self.metrics else self.measure(ctx, row, account, 'returned', 0)
