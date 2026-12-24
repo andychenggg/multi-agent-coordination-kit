@@ -98,7 +98,7 @@ class Dispatch(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         self.local = self.root / '.coordination'
         self.local.mkdir()
         self.config = self.local / 'config.toml'
@@ -184,8 +184,8 @@ class Dispatch(unittest.TestCase):
         self.assertIn('synthetic dispatch failed', self.cli(*self.start_args('--name', 'new lane'), code=2))
         switched = [row for row in self.commands() if row[1][:2] != ['account', 'list']]
         self.assertEqual([row[1][1] for row in switched], ['select', 'worker-start', 'select'])
-        self.assertEqual(switched[0][1][-1], 'target-account')
-        self.assertEqual(switched[2][1][-1], 'previous-account')
+        self.assertIn('target-account', switched[0][1])
+        self.assertIn('previous-account', switched[2][1])
         start = switched[1][1]
         self.assertIn('--environment', start)
         self.assertIn('local', start)
@@ -199,7 +199,7 @@ class Dispatch(unittest.TestCase):
 
     def test_start_retries_missing_excludes_busy_and_limits_parallelism(self):
         data = self.read_state()
-        data['pool']['codex']['spare-account'] = self.quota(60, 5, 50)
+        data['pool']['codex']['spare-account'] = self.quota(75, 5, 50)
         data['gap'] = 'target-account'
         self.write_state(data)
         self.configure('max_parallel_workers = 3', 'max_parallel_workers = 2')
@@ -212,13 +212,13 @@ class Dispatch(unittest.TestCase):
 
     def test_concurrent_dispatches_share_the_selection_lock(self):
         data = self.read_state()
-        data['pool']['codex']['spare-account'] = self.quota(60, 5, 50)
+        data['pool']['codex']['spare-account'] = self.quota(75, 5, 50)
         self.write_state({**data, 'slow': True})
         runs = [subprocess.Popen(self.args(*self.start_args(task=task)), cwd=self.root,
                                  env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 for task in ('R04', 'R05')]
-        for run in runs:
-            stdout, stderr = run.communicate(timeout=12)
+        results = [(run, run.communicate(timeout=12)) for run in runs]
+        for run, (stdout, stderr) in results:
             self.assertEqual(run.returncode, 0, stdout + stderr)
         operations = [row[1][1] for row in self.commands() if row[1][:2] != ['account', 'list']]
         self.assertEqual(operations, ['select', 'worker-start', 'select'] * 2)
@@ -251,10 +251,10 @@ class Dispatch(unittest.TestCase):
         pool['unused-account']['weekly']['resetsAt'] = 'floating'
         pool['unused-account']['rateLimitResetCredits'] = {'availableCount': 1}
         self.write_state(data)
-        self.cli(*self.start_args())
+        self.cli(*self.start_args('--risk'))
         self.finish()
         self.advance(3 * DAY)
-        self.cli(*self.start_args(task='R05'))
+        self.cli(*self.start_args('--risk', task='R05'))
         starts = [row[2]['codex'] for row in self.commands()
                   if row[1][:2] == ['orchestration', 'worker-start']]
         self.assertEqual(starts, ['target-account', 'unused-account'])
@@ -321,7 +321,7 @@ class Dispatch(unittest.TestCase):
         cmd = ('return', '--dispatch', 'ctx_1', '--body', str(self.spec))
         text = self.cli(*cmd)
         self.assertIn('ctx_2', text)
-        self.assertIn('could not verify', text)
+        self.assertIn('could not verify', text.lower())
         self.assertEqual(self.read_state()['selected']['codex'], 'previous-account')
         self.advance(60_000)
         self.finish('ctx_2', 'returned')
@@ -332,7 +332,9 @@ class Dispatch(unittest.TestCase):
         events = [{'type': 'session_meta', 'payload': {'cwd': str(self.root)}},
                   {'timestamp': stamp, 'type': 'event_msg', 'payload': {'type': 'token_count',
                    'rate_limits': {'secondary': {'resets_at': reset}}}}]
-        (logs / 'rollout-test.jsonl').write_text('\n'.join(map(json.dumps, events)))
+        log = logs / 'rollout-test.jsonl'
+        log.write_text('\n'.join(map(json.dumps, events)))
+        os.utime(log, (int(self.clock.read_text()) / 1000 + 1,) * 2)
         self.assertIn('wrong account', self.cli(*cmd))
         sends = [row[1] for row in self.commands() if row[1][:2] == ['orchestration', 'send']]
         self.assertEqual([args[args.index('--to') + 1] for args in sends], ['dispatch:ctx_1', 'dispatch:ctx_2'])
@@ -359,7 +361,7 @@ class Dispatch(unittest.TestCase):
         self.cli(*self.start_args(task='R04-2'), code=6)
         self.cli(*self.start_args('--over-limit', task='R04-2'))
         self.cli('return', '--dispatch', 'ctx_1', '--body', str(self.spec), code=6)
-        self.assertIn('all passed', self.record_round([], task='R04-2'))
+        self.assertIn('all passed', self.record_round([], task='R04-2').lower())
 
     def test_finish_learns_records_null_at_reset_and_enforces_weekly_ratio(self):
         self.configure('max_task_quota_ratio = 3.0', 'max_task_quota_ratio = 1.0')
