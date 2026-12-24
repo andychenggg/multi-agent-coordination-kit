@@ -100,7 +100,7 @@ max_task_quota_ratio = 3.0  # stop at this multiple of typical quota use for thi
 strategy = "weekly_urgency" # weekly_urgency: use the account most likely to waste weekly quota | current: keep the current one
 switch_margin = 0.20        # do not switch for urgency differences up to 20%
 use_system_account = "last" # Orca only, the machine's own sign-in: last (when nothing else fits) | any | never
-wake_unused_at = 0.80       # wake unused accounts once this share of weekly quota has been used
+wake_unused_at = 0.80       # boot also wakes accounts whose week has not started, once the last week used this share of all quota
 ignore_5h = false           # use true to pick accounts by weekly quota alone
 # The weekly quota cost of a full 5h window is learned automatically from 16.
 # Uncomment to use a fixed percentage instead.

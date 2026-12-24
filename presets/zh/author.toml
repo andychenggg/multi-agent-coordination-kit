@@ -98,7 +98,7 @@ max_task_quota_ratio = 3.0  # 达到同等大小任务平常用量的这个倍�
 strategy = "weekly_urgency" # weekly_urgency：优先用最可能浪费周额度的账号 | current：一直用当前账号
 switch_margin = 0.20        # 紧迫度差距在 20% 以内不换号
 use_system_account = "last" # 仅 Orca：系统本身登录的账号，last 最后才用 | any 同等对待 | never 不用
-wake_unused_at = 0.80       # 周额度用到此比例后，唤醒尚未启用的账号
+wake_unused_at = 0.80       # 最近一周用掉总额度的这个比例时，开机也唤醒周额度还没启动的账号
 ignore_5h = false           # 改为 true 时，选号只看周额度
 # 用满一个 5h 窗口消耗的周额度比例会自动学习，起始值为 16。
 # 去掉下一行的注释即可固定这个百分比。
