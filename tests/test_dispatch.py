@@ -56,7 +56,8 @@ if args[:2] == ['account', 'list']:
             if key == data.get('gap') and data['reads'] % 2 == 1:
                 continue
             limits = copy.deepcopy(original)
-            limits['updatedAt'] = now
+            if not limits.pop('used_at_override', False):
+                limits['updatedAt'] = now
             for window in ('session', 'weekly'):
                 row = limits.get(window)
                 if row and row['resetsAt'] == 'floating':
@@ -75,7 +76,10 @@ if args[:2] == ['account', 'list']:
     save()
     reply(result)
 elif args[:2] == ['account', 'select']:
-    data['selected'][args[args.index('--agent') + 1]] = args[args.index('--account') + 1]
+    target = args[args.index('--account') + 1]
+    if target == data.get('fail_select'):
+        sys.exit('synthetic account selection failed')
+    data['selected'][args[args.index('--agent') + 1]] = target
     save()
     reply({})
 elif args[:2] in (['orchestration', 'worker-start'], ['orchestration', 'send']):
@@ -86,6 +90,9 @@ elif args[:2] in (['orchestration', 'worker-start'], ['orchestration', 'send']):
         sys.exit('synthetic dispatch failed')
     data['dispatches'] = data.get('dispatches', 0) + 1
     save()
+    if data.get('bad_receipt') == args[1]:
+        print('{partial receipt')
+        sys.exit(0)
     reply({'dispatchId': f"ctx_{data['dispatches']}", 'workspace': 'fixture-workspace'})
 elif args[:2] == ['worktree', 'show']:
     reply({'path': str(root)})
@@ -150,7 +157,7 @@ class Dispatch(unittest.TestCase):
         preamble = ('import os, pathlib, sys, dispatch; '
                     'clock = pathlib.Path(os.environ["FIXTURE"]) / "clock"; '
                     'dispatch.now_ms = lambda: int(clock.read_text()); '
-                    'dispatch.sleep = lambda seconds: clock.write_text(str(dispatch.now_ms() + seconds * 1000)); '
+                    'dispatch.sleep = lambda seconds: clock.write_text(str(dispatch.now_ms() + int(seconds * 1000))); '
                     'sys.exit(dispatch.main())')
         return [sys.executable, '-c', preamble, *args]
 
@@ -164,9 +171,9 @@ class Dispatch(unittest.TestCase):
         log = self.root / 'commands'
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
-    def start_args(self, *args, task='R04', size='small'):
-        return ('start', '--task', task, '--step', 'implement', '--size', size,
-                '--spec', str(self.spec), *args)
+    def start_args(self, *args, task='R04', step='implement', size='small', default_tree=True):
+        tree = ('--worktree', 'name:fixture') if default_tree and not {'--name', '--worktree'}.intersection(args) else ()
+        return ('start', '--task', task, '--step', step, '--size', size, '--spec', str(self.spec), *tree, *args)
 
     def finish(self, dispatch='ctx_1', outcome='passed', *args):
         return self.cli('finish', '--dispatch', dispatch, '--outcome', outcome, *args)
@@ -180,16 +187,72 @@ class Dispatch(unittest.TestCase):
         return self.cli('round', '--task', task, '--step', step, '--failed', str(path), *args, code=code)
 
     def codex_log(self, reset, cwd=None, name='test'):
+        self.codex_usage([(int(self.clock.read_text()) + 1000, 0, 0, 0)], reset, cwd, name)
+
+    def codex_usage(self, readings, weekly_reset, cwd=None, name='test'):
         logs = self.system / 'sessions'
         logs.mkdir(parents=True, exist_ok=True)
-        at = int(self.clock.read_text()) / 1000 + 1
-        stamp = time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(at))
-        events = [{'type': 'session_meta', 'payload': {'cwd': str(cwd or self.root)}},
-                  {'timestamp': stamp, 'type': 'event_msg', 'payload': {'type': 'token_count',
-                   'rate_limits': {'secondary': {'resets_at': reset // 1000}}}}]
+        events = [{'type': 'session_meta', 'payload': {'cwd': str(cwd or self.root)}}]
+        for at, short_used, week_used, cached in readings:
+            stamp = time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(at / 1000))
+            short_reset, short_used = short_used if isinstance(short_used, tuple) else (self.now + HOUR, short_used)
+            events.append({'timestamp': stamp, 'type': 'event_msg', 'payload': {'type': 'token_count',
+                           'info': {'last_token_usage': {'input_tokens': 100, 'cached_input_tokens': cached}},
+                           'rate_limits': {'primary': {'window_minutes': 300, 'used_percent': short_used,
+                                                       'resets_at': short_reset // 1000},
+                                           'secondary': {'window_minutes': 10080, 'used_percent': week_used,
+                                                         'resets_at': weekly_reset // 1000}}}})
         log = logs / f'rollout-{name}.jsonl'
         log.write_text('\n'.join(map(json.dumps, events)))
-        os.utime(log, (at, at))
+        os.utime(log, (at / 1000, at / 1000))
+
+    def test_start_requires_explicit_placement_and_reports_selector_with_base(self):
+        self.assertIn('--name', self.cli(*self.start_args(default_tree=False), code=2))
+        self.assertFalse(self.commands())
+        self.configure('integration_branch = "main"', 'integration_branch = "integration"')
+        for name, flags in [('fresh', ()), ('custom', ('--base', 'release'))]:
+            output = self.cli(*self.start_args('--name', name, *flags))
+            self.assertIn('\nid:fixture-workspace\n', output)
+            self.finish(f'ctx_{1 if name == "fresh" else 2}')
+        self.cli(*self.start_args('--worktree', 'id:fixture-workspace'))
+        launches = [row[1] for row in self.commands() if row[1][:2] == ['orchestration', 'worker-start']]
+        self.assertEqual([args[args.index('--base-branch') + 1] for args in launches[:2]], ['integration', 'release'])
+        self.assertNotIn('--base-branch', launches[2])
+
+    def test_failed_restore_explains_manual_recovery(self):
+        self.write_state({**self.read_state(), 'fail_select': 'previous-account'})
+        output = self.cli(*self.start_args(), code=2)
+        self.assertIn('ctx_1', output)
+        self.assertIn('orca account select --agent codex --account previous-account', output)
+
+    def test_uncertain_start_and_send_receipts_prompt_inspection(self):
+        self.write_state({**self.read_state(), 'bad_receipt': 'worker-start'})
+        recovery = 'orca orchestration worker-list --environment local'
+        self.assertIn(recovery, self.cli(*self.start_args(), code=2))
+        self.assertEqual(self.read_state()['selected']['codex'], 'previous-account')
+        self.write_state({**self.read_state(), 'bad_receipt': 'send'})
+        self.cli(*self.start_args())
+        self.finish('ctx_2', 'returned')
+        self.assertIn(recovery, self.cli('return', '--dispatch', 'ctx_2', '--body', str(self.spec), code=2))
+        self.assertEqual(self.read_state()['selected']['codex'], 'previous-account')
+
+    def test_worker_command_timeout_is_180_and_prompts_inspection(self):
+        import contextlib
+        import io
+        from unittest.mock import patch
+
+        import dispatch
+        from test_check_config import author
+
+        with patch.dict(os.environ, self.env):
+            runner = dispatch.Dispatch(self.config, author())
+        for command in ('worker-start', 'send'):
+            with self.subTest(command=command), patch('dispatch.run', side_effect=subprocess.TimeoutExpired(command, 180)) as run:
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output), self.assertRaises(ValueError):
+                    runner.launch('orchestration', command)
+                self.assertEqual(run.call_args.kwargs['timeout'], 180)
+                self.assertIn('orca orchestration worker-list --environment local', output.getvalue())
 
     def test_failed_start_restores_previous_selection(self):
         self.write_state({**self.read_state(), 'fail': True})
@@ -217,7 +280,9 @@ class Dispatch(unittest.TestCase):
         self.configure('max_parallel_workers = 3', 'max_parallel_workers = 2')
         self.assertIn('ctx_1', self.cli(*self.start_args('--worktree', 'name:one')))
         self.assertIn('ctx_2', self.cli(*self.start_args('--worktree', 'name:two', task='R05')))
-        self.cli(*self.start_args(task='R06'), code=3)
+        output = self.cli(*self.start_args(task='R06'), code=3)
+        self.assertRegex(output, r'ctx_1.*ctx_2')
+        self.assertIn('finish', output)
         starts = [row for row in self.commands() if row[1][:2] == ['orchestration', 'worker-start']]
         self.assertEqual([row[2]['codex'] for row in starts], ['target-account', 'spare-account'])
         self.assertEqual(self.read_state()['selected']['codex'], 'previous-account')
@@ -305,7 +370,7 @@ class Dispatch(unittest.TestCase):
                          {'target-account': 2, 'fallback-target': 1, 'broken-account': 2,
                           'gemini-account': 1, 'system': 1})
         calls = [row for row in self.commands() if row[0] != 'orca']
-        self.assertTrue(all(b[-1] - a[-1] >= 15_000 for a, b in zip(calls, calls[1:])))
+        self.assertEqual([row[-1] for row in calls[:5]], [self.now] * 5)
         self.assertGreaterEqual(calls[5][-1] - calls[4][-1], 120_000)
         self.assertIn('--skip-git-repo-check', calls[0][1])
         agy = next(row for row in calls if row[0] == 'agy')
@@ -335,6 +400,19 @@ class Dispatch(unittest.TestCase):
         self.cli('boot')
         self.assertEqual(self.read_state()['attempts'], {'unused-account': 1})
 
+    def test_boot_spaces_unused_weekly_accounts(self):
+        data = self.read_state()
+        pool = data['pool']['codex']
+        for name in ('new-account-one', 'new-account-two'):
+            (self.orca_data / 'codex-accounts' / name / 'home').mkdir(parents=True)
+            pool[name] = self.quota(100, 7, 100)
+            for window in ('session', 'weekly'):
+                pool[name][window]['resetsAt'] = 'floating'
+        self.write_state(data)
+        self.configure('wake_unused_at = 0.80', 'wake_unused_at = 0.0')
+        self.cli('boot')
+        self.assertEqual([row[-1] for row in self.commands() if row[0] == 'codex'], [self.now, self.now + 15_000])
+
     def test_return_keeps_chain_and_warns_about_reading(self):
         self.assertIn('record', self.cli('return', '--dispatch', 'ctx_missing', '--body', str(self.spec), code=4))
         self.cli(*self.start_args())
@@ -347,6 +425,7 @@ class Dispatch(unittest.TestCase):
         text = self.cli(*cmd)
         self.assertIn('ctx_2', text)
         self.assertIn('could not verify', text.lower())
+        self.assertEqual(int(self.clock.read_text()), self.now + 100_000)
         self.assertEqual(self.read_state()['selected']['codex'], 'previous-account')
         self.advance(60_000)
         self.finish('ctx_2', 'returned')
@@ -361,10 +440,11 @@ class Dispatch(unittest.TestCase):
         self.advance(60_000)
         self.finish('ctx_1', 'returned')
         pool = self.read_state()['pool']['codex']
-        self.codex_log(pool['target-account']['weekly']['resetsAt'])
+        self.codex_log(pool['target-account']['weekly']['resetsAt'] + 4000)
         self.codex_log(pool['previous-account']['weekly']['resetsAt'], self.root / 'other', 'unrelated')
         args = ('return', '--dispatch', 'ctx_1', '--body', str(self.spec))
         self.assertIn('account verified', self.cli(*args))
+        self.assertEqual(int(self.clock.read_text()), self.now + 65_000)
         self.advance(4 * HOUR + 1)
         self.assertIn('idle', self.cli(*args, code=4))
 
@@ -389,6 +469,75 @@ class Dispatch(unittest.TestCase):
         self.cli(*self.start_args('--over-limit', task='R04-2'))
         self.cli('return', '--dispatch', 'ctx_1', '--body', str(self.spec), code=6)
         self.assertIn('all passed', self.record_round([], task='R04-2').lower())
+
+    def test_bug_identifiers_have_separate_round_limits(self):
+        self.configure('max_task_fix_rounds = 6', 'max_task_fix_rounds = 1')
+        self.record_round(['failure'], task='BUG-12-2')
+        self.cli(*self.start_args(task='BUG-12'), code=6)
+        self.cli(*self.start_args(task='BUG-13'))
+
+    def test_budget_averages_dispatched_steps_and_includes_the_prospective_step(self):
+        self.configure('max_task_quota_ratio = 3.0', 'max_task_quota_ratio = 1.0')
+        self.cli(*self.start_args('--risk'))
+        self.advance(60_000)
+        data = self.read_state()
+        data['pool']['codex']['target-account']['session']['usedPercent'] += 24
+        self.write_state(data)
+        self.finish('ctx_1', 'returned')
+        self.cli('return', '--dispatch', 'ctx_1', '--body', str(self.spec), code=6)
+        self.cli(*self.start_args('--risk'), code=6)
+        self.cli(*self.start_args(step='ui_design'))
+        self.advance(60_000)
+        self.finish('ctx_2')
+        self.cli(*self.start_args('--risk', step='risk_test'))
+
+    def test_codex_finish_prefers_scoped_logs_and_records_metadata(self):
+        self.cli(*self.start_args('--risk'))
+        self.record_round(['failure'])
+        reset = self.now + 2 * DAY
+        self.codex_usage([(self.now - 1000, 0, 0, 0), (self.now + 1000, 13, 8, 40),
+                          (self.now + 2000, 32, 11, 75)], reset)
+        self.codex_usage([(self.now + 1000, 0, 0, 0), (self.now + 2000, 80, 80, 0)], reset,
+                         self.root / 'unrelated', 'wrong-tree')
+        self.advance(3000)
+        self.finish()
+        row = self.metrics()[0]
+        self.assertEqual((row['started'], row['ended']), (self.now, self.now + 3000))
+        self.assertEqual((row['used_5h'], row['used_weekly'], row['cache_hit']), (19, 3, 0.75))
+        self.assertEqual((row['reset_5h'], row['reset_weekly']), ((self.now + HOUR) // 1000 * 1000, reset // 1000 * 1000))
+        self.assertEqual((row['risk'], row['rounds']), (True, 1))
+
+    def test_crossing_codex_reset_stays_unknown_even_with_orca_data(self):
+        self.cli(*self.start_args())
+        self.codex_usage([(self.now + 1000, (self.now + 1500, 19), 8, 40),
+                          (self.now + 2000, 32, 11, 75)], self.now + 2 * DAY)
+        self.advance(3000)
+        self.assertIn('5h used -', self.finish())
+        self.assertIsNone(self.metrics()[0]['used_5h'])
+
+    def test_finish_retries_codex_account_verification(self):
+        self.cli(*self.start_args())
+        self.finish('ctx_1', 'returned')
+        self.assertIn('could not verify', self.cli('return', '--dispatch', 'ctx_1', '--body', str(self.spec)).lower())
+        pool = self.read_state()['pool']['codex']
+        self.codex_log(pool['previous-account']['weekly']['resetsAt'] + 4000)
+        self.advance(2000)
+        self.assertIn('wrong account', self.finish('ctx_2'))
+        self.assertEqual(self.metrics()[1]['account'], 'previous')
+
+    def test_non_codex_finish_rejects_a_reading_before_dispatch(self):
+        data = self.read_state()
+        data['pool']['antigravity']['gemini-account'].update(updatedAt=self.now - 20_000, used_at_override=True)
+        self.write_state(data)
+        self.cli(*self.start_args('--next-model'))
+        data = self.read_state()
+        reading = data['pool']['antigravity']['gemini-account']
+        reading.update(updatedAt=self.now - 10_000, used_at_override=True)
+        reading['weekly']['usedPercent'] += 3
+        self.write_state(data)
+        self.advance(60_000)
+        self.assertIn('weekly used -', self.finish())
+        self.assertIsNone(self.metrics()[0]['used_weekly'])
 
     def test_finish_learns_records_null_at_reset_and_enforces_weekly_ratio(self):
         self.configure('max_task_quota_ratio = 3.0', 'max_task_quota_ratio = 1.0')
@@ -451,6 +600,7 @@ class Dispatch(unittest.TestCase):
         self.assertIn('9/10', summary)
         self.assertIn('Independent test issues: 1', summary)
         self.assertIn('Post-merge regression issues: 1', summary)
+        self.assertIn('gpt-6.2-sol 9/10', summary)
         self.assertIn('R01', summary)
         self.cli(*self.start_args(task='R11'))
         self.finish('ctx_11')
