@@ -243,7 +243,7 @@ class Dispatch:
         if override:
             return False
         root = root_task(task)
-        rounds = sum(root_task(row['task']) == root for row in self.rounds)
+        rounds = len(rows := [r for r in self.rounds if root_task(r['task']) == root]) - len({(r['task'], r['step']) for r in rows})
         steps = {(r['task'], r['step']) for r in self.workers.values() if root_task(r['task']) == root}
         steps.add((task, step))
         ratio = sum(r['quota_ratio'] or 0 for r in [*self.metrics.values(), *([extra] if extra else [])]
@@ -435,7 +435,7 @@ class Dispatch:
         print(result)
         if not failed:
             self.say('All passed', '全部通过')
-        elif result != 'progress' or sum(r['model'] == model for r in history) + 1 >= self.limits['max_fix_rounds']:
+        elif result != 'progress' or sum(r['model'] == model for r in history[1:]) + bool(history) >= self.limits['max_fix_rounds']:
             self.say('Start the next model with the handoff', '用交接记录启动下一个模型')
         else:
             self.say('Return the failures to the same worker', '把失败用例退回给同一个 worker')
@@ -454,7 +454,7 @@ class Dispatch:
             coefficient = quota.weekly_coefficient(self.settings, agent, plan) or quota.DEFAULT_COEFFICIENT
             estimate = used_weekly * 100 / coefficient
         at = now_ms()
-        rounds = sum((r['task'], r['step']) == (row['task'], row['step']) for r in self.rounds)
+        rounds = max(0, sum((r['task'], r['step']) == (row['task'], row['step']) for r in self.rounds) - 1)
         return {**{key: row.get(key) for key in ('task', 'step', 'size', 'agent', 'model', 'effort', 'chain', 'risk')},
                 'dispatch': ctx, 'at': at, 'started': started, 'ended': at, 'rounds': rounds,
                 'account': row['account'][:8] if before or agent != 'claude' else None,
