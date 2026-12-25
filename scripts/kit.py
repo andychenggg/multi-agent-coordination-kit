@@ -22,18 +22,24 @@ try:
 except ModuleNotFoundError:
     sys.exit("kit.py needs Python 3.11 or newer")
 
-VERSION = "0.2.0"
+from check_config import LANGUAGES, check, print_diagnostics
+
+VERSION = "0.3.0"
 KIT = Path(__file__).resolve().parent.parent
 BEGIN = "<!-- multi-agent-coordination-kit:begin"
 END = "<!-- multi-agent-coordination-kit:end -->"
 ADOPTION = "docs/ADOPTION.md"
-LANGUAGES = ("en", "zh")
 # Owned by the kit: overwritten by upgrade. config.toml belongs to the project.
 MANAGED = {
     "assets/COORDINATOR.md": ".coordination/COORDINATOR.md",
     "assets/WORKER.md": ".coordination/WORKER.md",
     "assets/build-lock.sh": ".coordination/build-lock.sh",
+    "assets/coordination.gitignore": ".coordination/.gitignore",
+    "scripts/check_config.py": ".coordination/check_config.py",
+    "scripts/dispatch.py": ".coordination/dispatch.py",
     "scripts/pick_account.py": ".coordination/pick_account.py",
+    "scripts/quota.py": ".coordination/quota.py",
+    "scripts/usage.py": ".coordination/usage.py",
     "NOTICE": ".coordination/NOTICE",
 }
 INVENTORY_TITLES = {
@@ -74,14 +80,19 @@ def integration_branch():
     return git("branch", "--show-current") or sys.exit("Check out the integration branch first.")
 
 
-def load_config(root):
+def read_config(root):
     path = root / ".coordination/config.toml"
     if not path.exists():
         sys.exit("No .coordination/config.toml here. Run init or adopt first.")
     try:
-        return tomllib.loads(path.read_text(encoding="utf-8"))
-    except tomllib.TOMLDecodeError as error:
+        source = path.read_bytes().decode("utf-8")
+        return source, tomllib.loads(source)
+    except (OSError, ValueError, RecursionError) as error:
         sys.exit(f".coordination/config.toml is not valid TOML: {error}")
+
+
+def load_config(root):
+    return read_config(root)[1]
 
 
 def set_top_level(root, key, value):
@@ -169,90 +180,38 @@ def inventory(root, language):
     return "\n\n".join(section(*pair) for pair in zip(titles, found))
 
 
-def config_errors(config):
-    errors = []
-    coordinator = config.get("coordinator")
-    if not isinstance(coordinator, dict):
-        errors.append("there must be exactly one [coordinator] table")
-    elif "count" in coordinator:
-        errors.append("[coordinator] cannot have a count: there is always exactly one")
-    elif not coordinator.get("agent") or not coordinator.get("model"):
-        errors.append("[coordinator] needs agent and model")
-    elif "fallback" in coordinator:
-        fallback = coordinator["fallback"]
-        if not isinstance(fallback, dict) or not fallback.get("agent") or not fallback.get("model"):
-            errors.append("[coordinator] fallback must be one model with agent and model")
-    if config.get("language") not in LANGUAGES:
-        errors.append('language must be "en" or "zh"')
-    if config.get("state") not in ("adopting", "active"):
-        errors.append('state must be "adopting" or "active"')
-    if config.get("dispatcher") not in ("orca", "manual"):
-        errors.append('dispatcher must be "orca" or "manual"')
-    for key in ("integration_branch", "tracker", "handoffs", "worktree_root"):
-        if not config.get("project", {}).get(key):
-            errors.append(f"[project] needs {key}")
-
-    steps = config.get("steps") or []
-    if not steps:
-        errors.append("at least one [[steps]] entry is needed")
-    ids = [step.get("id") for step in steps]
-    if len(ids) != len(set(ids)):
-        errors.append("step ids must be unique")
-    for step in steps:
-        name = f"step {step.get('id') or '(no id)'}"
-        if not step.get("id") or not step.get("does"):
-            errors.append(f"{name}: needs id and does")
-        if step.get("when", "always") not in ("always", "ui"):
-            errors.append(f'{name}: when must be "always" or "ui"')
-        if step.get("run") == "coordinator":
-            if step.get("models") or step.get("count", 1) != 1:
-                errors.append(f"{name}: runs in the coordinator, so it takes no models or count")
-        elif step.get("run") == "worker":
-            models, count = step.get("models") or [], step.get("count", 1)
-            if not isinstance(count, int) or count < 1 or count > len(models):
-                errors.append(f"{name}: count must be between 1 and the number of models")
-            if any(not m.get("agent") or not m.get("model") for m in models):
-                errors.append(f"{name}: every model needs agent and model")
-            if step.get("id") == "integrate":
-                errors.append(f"{name}: only the coordinator merges")
-        else:
-            errors.append(f'{name}: run must be "coordinator" or "worker"')
-
-    for key in ("max_parallel_workers", "max_fix_rounds", "max_models_per_step"):
-        value = config.get("limits", {}).get(key)
-        if not isinstance(value, int) or value < 1:
-            errors.append(f"[limits] {key} must be a whole number of at least 1")
-    strategy = config.get("accounts", {}).get("strategy")
-    if strategy not in ("weekly_urgency", "current"):
-        errors.append('[accounts] strategy must be "weekly_urgency" or "current"')
-    elif strategy == "weekly_urgency" and config.get("dispatcher") != "orca":
-        errors.append('[accounts] strategy "weekly_urgency" needs dispatcher = "orca"')
-    return errors
-
-
 def installation_errors(root, config):
-    errors = [f"{target} is missing, run upgrade"
+    zh = config["language"] == "zh"
+    errors = [f"`{target}` 缺失，请运行 upgrade。" if zh else f"`{target}` is missing. Run upgrade."
               for target in MANAGED.values() if not (root / target).exists()]
-    if config.get("kit_version") != VERSION:
-        errors.append(f"project uses kit {config.get('kit_version')}, this is {VERSION}, run upgrade")
+    version = config["kit_version"]
+    if version != VERSION:
+        errors.append(f"`kit_version` 当前为 {version!r}，应为 {VERSION!r}。请运行 upgrade。" if zh
+                      else f"`kit_version` is {version!r}, but expected {VERSION!r}. Run upgrade.")
     if config.get("state") == "active":
         agents, claude = root / "AGENTS.md", root / "CLAUDE.md"
         if not agents.exists() or BEGIN not in agents.read_text(encoding="utf-8"):
-            errors.append("AGENTS.md does not contain the workflow block, run upgrade")
+            errors.append("AGENTS.md 缺少协作流程区块，请运行 upgrade。" if zh
+                          else "AGENTS.md needs the workflow block. Run upgrade.")
         elif not claude.exists() or not imports_agents(claude, agents):
-            errors.append("CLAUDE.md does not import AGENTS.md, run upgrade")
+            errors.append("CLAUDE.md 需要导入 AGENTS.md，请运行 upgrade。" if zh
+                          else "CLAUDE.md needs to import AGENTS.md. Run upgrade.")
     return errors
 
 
 def report(root):
     config = load_config(root)
-    errors = config_errors(config) or installation_errors(root, config)
-    for error in errors:
-        print(f"error: {error}")
+    errors, warnings = check(config, root=root)
+    errors = errors or installation_errors(root, config)
+    print_diagnostics(config, errors, warnings)
     if errors:
         sys.exit(1)
-    print(f"ok: state {config['state']}, {len(config['steps'])} steps, "
-          f"coordinator {config['coordinator']['model']}")
+    if config["language"] == "zh":
+        print(f"检查通过。状态为 {config['state']}，共 {len(config['steps'])} 个步骤，"
+              f"协调者模型为 {config['coordinator']['model']}。")
+    else:
+        print(f"ok: state {config['state']}, {len(config['steps'])} steps, "
+              f"coordinator {config['coordinator']['model']}")
 
 
 def cmd_init(root, args):
@@ -287,20 +246,64 @@ def cmd_activate(root, args):
         sys.exit(f"{ADOPTION} is missing, so the handover cannot be verified.")
     open_items = re.findall(r"(?m)^\s*- \[ \] (.+)$", checklist.read_text(encoding="utf-8"))
     problems = [f"open: {item}" for item in open_items]
-    problems += [f"config: {error}" for error in config_errors(config)]
+    errors, warnings = check(config, root=root)
+    problems += errors
     if problems:
+        print_diagnostics(config, [], warnings)
         sys.exit("The handover is not finished:\n" + "\n".join(problems))
     install_rules(root)
     set_top_level(root, "state", "active")
     report(root)
 
 
+def migrate_config(root, source, config):
+    expected = {**config, "kit_version": VERSION}
+    zh = config.get("language") == "zh"
+    versioned = source
+    if config.get("kit_version") != VERSION:
+        pattern = r"""(?m)^([ \t]*(?:kit_version|"kit_version"|'kit_version')[ \t]*=[ \t]*)(["'])[^"'\r\n]*\2(?=[ \t]*(?:#|\r?$))"""
+        versioned = re.sub(pattern, rf"\g<1>\g<2>{VERSION}\g<2>", source, count=1)
+        if tomllib.loads(versioned).get("kit_version") != VERSION:
+            sys.exit(f'请手动将 kit_version 改为 "{VERSION}" 后重试。' if zh
+                     else f'Set kit_version to "{VERSION}" manually and retry.')
+    weekly, task = "weekly_per_5h_window", "task_5h_percent"
+    defaults = {weekly: 10, task: {"small": 15, "medium": 35, "large": 70}}
+    accounts = config.get("accounts")
+    pending = [key for key, value in defaults.items() if isinstance(accounts, dict) and accounts.get(key) == value]
+    candidate, verified = versioned, False
+    if pending:
+        expected["accounts"] = {key: value for key, value in accounts.items() if key not in pending}
+        table, lines = "", []
+        for line in versioned.splitlines(keepends=True):
+            content, marker, comment = line.partition("#")
+            statement = content.strip()
+            if statement.startswith("["):
+                table = statement
+            if ((weekly in pending and table == "[accounts]" and re.fullmatch(rf"{weekly}\s*=\s*10", statement))
+                    or (task in pending and table == "[accounts.task_5h_percent]" and statement)):
+                line = re.match(r"[ \t]*", line)[0] + marker + comment if marker else ""
+            lines.append(line)
+        candidate = "".join(lines)
+        try:
+            verified = tomllib.loads(candidate) == expected
+        except (ValueError, RecursionError):
+            pass
+    result = candidate if verified else versioned
+    if result != source:
+        (root / ".coordination/config.toml").write_bytes(result.encode("utf-8"))
+    for key in pending:
+        if verified:
+            print(f"已移除 accounts.{key}，改用自动学习。" if zh else f"Removed accounts.{key} to enable automatic learning.")
+        else:
+            print(f"请手动删除 accounts.{key} 以启用自动学习。" if zh else f"Remove accounts.{key} manually to enable automatic learning.")
+
+
 def cmd_upgrade(root, args):
-    config = load_config(root)
+    source, config = read_config(root)
     copy_managed(root)
     if config.get("state") == "active":
         install_rules(root)
-    set_top_level(root, "kit_version", VERSION)
+    migrate_config(root, source, config)
     report(root)
 
 

@@ -68,7 +68,8 @@ git clone https://github.com/andychenggg/multi-agent-coordination-kit ~/.agents/
 |---|---|
 | `.coordination/config.toml` | 步骤、模型和各种上限。[全部设置](references/config.zh-CN.md) |
 | `.coordination/COORDINATOR.md`、`WORKER.md` | 两种角色各自的规则 |
-| `.coordination/build-lock.sh`、`pick_account.py`、`NOTICE` | 让重型构建逐个执行；选账号（仅 Orca）；许可声明 |
+| `.coordination/dispatch.py`、`pick_account.py`、`quota.py` | 派工和退回、选账号、学习额度用量（仅 Orca） |
+| `.coordination/usage.py`、`check_config.py`、`build-lock.sh`、`NOTICE` | 提示 worker 何时交接；检查配置；让重型构建逐个执行；许可声明 |
 | `AGENTS.md`、`CLAUDE.md` | 加一小段，让每个会话都能找到规则。你原有的内容会保留 |
 | `docs/TRACKER.md`、`docs/handoffs/` | 任务状态和 worker 的报告 |
 

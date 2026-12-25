@@ -1,7 +1,7 @@
 # Starter setup for one subscription: a single Claude plan, no Orca.
 # For another provider, replace agent, model and effort with your own.
 
-kit_version = "0.2.0"
+kit_version = "0.3.0"
 language = "en"             # language for the developer and the tracker: en | zh
 state = "active"            # adopting (handover in progress) | active; maintained by kit.py
 dispatcher = "manual"       # orca: start workers through Orca | manual: you open each session yourself
@@ -20,7 +20,7 @@ effort = "medium"
 
 # Steps run in order. Add, change or remove them freely.
 #   run    = "coordinator": the coordinator does it | "worker": given to a worker
-#   when   = "always" | "ui" (only for tasks that change the interface)
+#   when   = "always" | "ui" (interface changes) | "risk" (high-risk tasks)
 #   models = in order of preference; the first `count` start together, the rest are fallbacks
 #   count  = how many models work on this step at once
 
@@ -51,6 +51,8 @@ when = "always"
 max_parallel_workers = 1
 max_fix_rounds = 2          # tries per model on the same problem before the fallback takes over
 max_models_per_step = 1     # after this many models fail, the coordinator stops and asks the developer
+max_task_fix_rounds = 6     # total fix rounds across the task
+max_task_quota_ratio = 3.0  # stop at this multiple of typical quota use for this task size
 
 [accounts]
 strategy = "current"        # current: keep the current account | weekly_urgency: use the one most likely to waste weekly quota (Orca only)

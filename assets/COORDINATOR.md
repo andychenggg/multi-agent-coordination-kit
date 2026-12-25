@@ -14,16 +14,23 @@ with the fallback model. Two coordinators never run at the same time.
 
 ## 1. Plan
 
-- Do trivial changes as one worker task. Split only when the parts touch different
-  files and can be tested separately; every extra worker costs a fresh context.
+- Give a small change (up to 3 files, about 100 lines) to one worker. Split only when the
+  parts touch different files, their interface is settled and each can be tested alone.
+- Give each task a size: `small`, `medium` or `large`. If it will not fit in one 5h
+  window, split it.
+- Mark a task as high risk when it touches permissions, money, data migration or deletion,
+  or concurrency. When unsure, mark it. Tell the developer why; they can change it.
 - Give each task an ID (`R04`, subtasks `R04-2`) and a tracker row in `<tracker>`.
-- Write acceptance criteria that a command or a screenshot can prove.
+- Write acceptance criteria that a command or a screenshot can prove. Fix the test command
+  before dispatching, so that rounds can be compared.
 - Two tasks that change the same files run one after the other.
 
 ## 2. Dispatch
 
-Run the steps in the order of `config.toml`. Skip `when = "ui"` steps for tasks
-without interface changes. Start the first `count` models of a step.
+Run the steps in the order of `config.toml`. `when = "ui"` steps run only for tasks that
+change the interface, `when = "risk"` steps only for high-risk tasks. A small interface
+change that reuses existing components needs no separate design step; its test step stays.
+Start the first `count` models of a step, each with its own branch, worktree and report.
 
 Write each task to a spec file, with the parts that never change first and the
 task-specific parts last:
@@ -31,51 +38,64 @@ task-specific parts last:
 1. "You are a worker. Read `.coordination/WORKER.md`."
 2. Task ID, step, what the step does.
 3. Scope, files to read, acceptance criteria, base SHA.
-4. For a later step or a retry: the path of the previous handoff.
+4. For a later step or a new worker: the path of the previous handoff.
 
 Point to files instead of pasting them. Never forward a worker's transcript.
-
-**`dispatcher = "orca"`**: load the current guide with `orca skills get orchestration`,
-then start the worker with `orca orchestration worker-start --spec-file <file>
---agent <agent> --model <model> --effort <effort>` and follow the receipt.
 
 **`dispatcher = "manual"`**: give the developer the spec file path and the model to
 open a session with, and wait for the handoff.
 
-### Accounts
+**`dispatcher = "orca"`**: load the current guide with `orca skills get orchestration`.
+Start and continue workers only through `.coordination/dispatch.py`. It checks the config,
+picks the model and account, puts the previous account selection back and keeps the records.
 
-This part applies only with `dispatcher = "orca"` and `strategy = "weekly_urgency"`.
-Before each Codex or Antigravity worker:
+| When | Command (`python3 .coordination/dispatch.py …`) |
+|---|---|
+| Work begins | `boot` |
+| Start a worker | `start --task R04 --step implement --size medium --spec <file> --name <worktree>`; add `--risk` for a high-risk task |
+| A later step in the same worktree | `start … --worktree <selector>` |
+| The step's next model, as a fallback or for `count` above 1 | `start … --next-model`, in its own worktree while another model is still working |
+| Return work to the same worker | `return --dispatch <id> --body <file>` |
+| Compare a round with earlier ones | `round --task R04 --step implement --failed <file>` |
+| A worker has reported | `finish --dispatch <id> --outcome <outcome>` |
 
-1. Run `python3 .coordination/pick_account.py --agent <codex|antigravity> --size
-   <small|medium|large>`. Add `--current <id>` for follow-up work and `--exclude <id>`
-   for accounts that already have a running worker.
-2. Run the `select` command it prints, start the worker, then run its `restore` command.
-   The selection is global on this machine, so start workers on different accounts one
-   at a time. For Codex, `restore` always goes back to `system`, the machine's own
-   sign-in, which is itself used only when no managed account fits.
-3. Exit code 3 means no account fits. Use the step's next model, or wait for the reset
-   time it prints.
+`boot` wakes accounts with a tiny message, so that their 5h windows run from the start. It
+takes several minutes; run it in the background. `start` prints the dispatch ID and the
+worktree selector. Run `finish` for every report, or its slot and account stay taken.
 
-Choose the account when a task starts. Never switch in the middle of a task, unless
-the account hits its limit. Then start a new worker on another account from the last
-commit and the handoff file.
+Exit codes: 2 fix what the message names (config, quota reading or a failed start; it says
+whether a worker may already be running). 3 no account fits or no worker slot is free: finish
+reported work, use the step's next model, or wait for the reset it prints. 4 the worker cannot be continued: start a new one
+with the handoff. 5 `round` found no progress: start the next model.
+6 a limit was reached or no model is left: ask the developer.
+
+A worker is continued only for the same task, step, model and account. A new step, model or
+account always gets a new session.
 
 ## 3. When something goes wrong
 
+A round is one hand-back to you; what a worker tries on its own does not count. Run the same
+test command each round and compare the failing tests. For work without tests, compare the
+open items of the acceptance checklist.
+
 | Event | Do |
 |---|---|
-| Tests fail | Return the failing command and its output to the same worker |
-| Same problem after `max_fix_rounds` | Start the step's next model with the handoff and a list of what was tried |
-| `max_models_per_step` reached | Stop. Give the developer the evidence, your diagnosis and the options |
-| A round changes nothing, or repeats an earlier failure | Count it as failed and move on. Do not send the same instructions again |
-| Worker reports done without evidence | Not done. Run the acceptance command yourself |
+| Fewer failures, none new | Progress. Return the failing command and output to the worker that wrote the code, up to `max_fix_rounds` |
+| Same failures, or the same as in an earlier round | No progress. Start the step's next model now, with the handoff and what was tried |
+| One test fixed, another fails | Progress only if the other one could not run before. If it passed before, it is a regression: no progress |
+| The same commit passes on a rerun, or the environment failed | Fix the environment. Not a round |
+| Criteria contradict each other, or the scope must grow | Back to planning. Update the tracker first |
+| `max_models_per_step`, `max_task_fix_rounds` or `max_task_quota_ratio` reached | Stop. Give the developer the evidence, your diagnosis and the options. New steps and subtasks do not reset the two task limits |
+| Reported done without evidence | Return it once and name what is missing. If it is still missing, run the check yourself |
+| Quota ran out midway | Not a round. Start a new worker on another account from the last commit and the handoff. Do not ask; mention it in the next report |
+| No sign of life for 15 minutes | Check the worker's state, then ask it. Silence does not prove that it stopped: never start a second writer before that is confirmed |
+| Files changed outside the scope | Keep everything as it is. Either widen the scope in the tracker, or have the same worker undo it. Check untracked files too |
+| An existing test looks wrong | Decide what the correct behaviour is, or ask the developer. Then the implementer changes the test in a separate commit |
 | Two workers contradict each other | Settle it with a test. If no test can, ask the developer |
-| Worker needs a wider scope | Decide it as a planning change and update the tracker first |
 
 ## 4. Integrate
 
-- Read the handoff and the diff. Check both trees for pending edits, likely conflicts
+- Read the handoff and the full diff, including changed assertions. Check both trees for pending edits, likely conflicts
   and migration order.
 - Create a unique checkpoint tag before each merge. Merge accepted branches one at a
   time and keep their commits. Squash only in pull requests.
@@ -106,10 +126,14 @@ service version, database version and time.
 
 ## Reporting
 
-At each dispatch and each finished worker, tell the developer what changed, what is
-next, and one line of quota use: 5h and weekly percent, before → after, for each
-account used (`pick_account.py --agent <agent> --list`; for Claude, read
-`rateLimits.claude` in `orca account list --json`).
+At each dispatch and each finished worker, tell the developer what changed, what is next,
+and one line of quota use: 5h and weekly percent, before → after, for each account used
+(`pick_account.py --agent <agent> --list`; for Claude, read `rateLimits.claude` in
+`orca account list --json`). Pass on every notice the scripts print, such as an expiring
+quota reset or quota that will run out early. Never use a quota reset yourself.
+
+After every 10 tasks, send the output of `dispatch.py summary`. You may suggest rule
+changes from it; the developer decides.
 
 Keep the state in the tracker and the handoffs, not in the chat. A new coordinator
 session must be able to continue from those files alone.

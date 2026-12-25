@@ -1,19 +1,24 @@
 # <TASK-ID> — <short title>
 
+Keep this under 60 lines. Delete optional parts that do not apply.
+
 - Step: `<step id>` · Date: YYYY-MM-DD · Model: `<model> <effort>`
 - Branch: `<branch>` · Worktree: `<absolute path>`
 - Base SHA: `<full SHA>` · Last work commit before this report: `<full SHA>`
-- Migrations: none | `<file>` (version X → Y)
-- Configuration / env vars: none | list
-- Merge readiness: ready | blocked by …
+- Status: done | in progress | blocked by …
+
+## Next
+
+- Command to run first, and the expected result: `<command>` → …
+- Not finished yet:
 
 ## Result
 
 What was wrong or missing, and what changed.
 
-## Changed files
+## Where to look
 
-- `path`: why
+- `path:line`: what is there, and why it was done this way
 
 ## Verification
 
@@ -23,7 +28,11 @@ What was wrong or missing, and what changed.
 
 Not run, and why:
 
-Screenshots (desktop and mobile, for interface changes):
+## Rounds
+
+| Round | Commit | Failing tests |
+|---|---|---|
+| 1 | `<SHA>` | |
 
 ## Tried and rejected
 
@@ -31,6 +40,8 @@ What did not work, so the next model does not repeat it.
 
 ## Risks and open issues
 
-## Proposed changelog entries
+## Optional
 
-The coordinator merges these.
+- Migrations: `<file>` (version X → Y)
+- Configuration / env vars:
+- Screenshots, desktop and mobile:
