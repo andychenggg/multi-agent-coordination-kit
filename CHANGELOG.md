@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 (unreleased)
+## 0.3.0 (2026-12-24)
 
 Upgrade with `python3 KIT/scripts/kit.py upgrade`. Your steps and models stay as they are; compare them with the new presets if you want the shorter flow.
 
