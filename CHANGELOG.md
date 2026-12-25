@@ -10,6 +10,7 @@ Upgrade with `python3 KIT/scripts/kit.py upgrade`. Your steps and models stay as
 - **Learned estimates**: the weekly cost of a 5h window and the quota per task size come from real use. The old fixed value of 10 was too low; on ChatGPT Plus we measured about 16.
 - **Account picking**: ties go to the account whose week resets first, unstarted accounts no longer jump the queue, accounts without a 5h window work, and `system` is recognised in every state.
 - **Config check** rejects wrong values with a readable message, warns about misspelled keys, and runs before `boot` and `start`.
+- **Developer steps**: when only you can do something, the coordinator guides you one step at a time. Each step says where to go, what to do, what to look at and what to send back.
 - **Handoffs** now say what to run next. `usage.py` tells a worker when to hand over.
 - Each dispatch is recorded locally in `.coordination/metrics.jsonl`, with a summary every 10 tasks.
 

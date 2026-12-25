@@ -36,6 +36,9 @@ Values in angle brackets come from `[project]` in `.coordination/config.toml`.
 - After each working part: commit, update the handoff file, then with `dispatcher = "orca"`
   run `python3 .coordination/usage.py`. `CONTINUE`: go on. `HANDOFF`: complete the handoff,
   then go on. `STOP`: finish the part in hand, complete the handoff and report.
+- If something needs a person (a sign-in, a payment, a real device), do everything around it
+  first. Then tell the coordinator the exact actions in order, what a correct result looks
+  like for each, and how you will check it.
 - If the same fix fails twice, stop and report what you tried.
 
 ## Finish

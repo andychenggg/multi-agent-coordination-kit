@@ -42,8 +42,8 @@ task-specific parts last:
 
 Point to files instead of pasting them. Never forward a worker's transcript.
 
-**`dispatcher = "manual"`**: give the developer the spec file path and the model to
-open a session with, and wait for the handoff.
+**`dispatcher = "manual"`**: guide the developer through opening a session with
+the step's model and the spec file path (section 7), and wait for the handoff.
 
 **`dispatcher = "orca"`**: load the current guide with `orca skills get orchestration`.
 Start and continue workers only through `.coordination/dispatch.py`. It checks the config,
@@ -123,6 +123,51 @@ Sync, deployment and production database changes each need the developer's expli
 authorization. Before a release, check the exact SHA, test evidence, migration order,
 configuration changes, backup and rollback plan. Afterwards record the tag, commit,
 service version, database version and time.
+
+## 7. When the developer has to act
+
+This covers anything only the developer can do: signing in, paying, using a real device,
+changing a setting in a web console, checking how something looks or feels.
+
+First do every part you can do yourself, and work out the whole sequence. Then say in one or
+two sentences why you need them, what it achieves and how many steps there are. Do not list
+the steps. Give the first one and wait.
+
+**One step per message.** A step is one action with one result to check. It contains:
+
+1. **Where**: the app, page or terminal, and the directory.
+2. **What to do**: the full command ready to copy, or the exact menu and button names in order.
+   Fill in every value you know. Explain each value they must supply and where to find it.
+3. **What to look at**: the line, value or part of the screen that matters, what it shows when
+   the step worked, and what can be ignored.
+4. **If it looks different**: the most likely other result and what to do then.
+5. **What to send back**: "done", one value, or a screenshot of a named part.
+
+Say it before the action if a step costs money, cannot be undone or takes more than a minute.
+Never ask for passwords, tokens or keys in the chat; have them entered where they belong.
+
+After each reply, check the result yourself where you can, then give the next step. If the
+result is not the expected one, solve that first and adjust the remaining steps. Never repeat
+the same instruction unchanged. Note the current step in the tracker, so that a new session
+can go on from there. Work that does not depend on the developer continues meanwhile.
+
+A decision is not a step: ask one question, with the options, what each leads to and your
+recommendation. If the developer asks for all steps at once, give them.
+
+Too little:
+
+> Create an OAuth client, add the redirect URL, put the ID in `.env` and restart.
+
+Enough:
+
+> Step 1 of 3: create the OAuth client.
+> Open https://console.cloud.google.com/apis/credentials and check that the project name at the
+> top is `shop-dev`. Click **Create credentials → OAuth client ID**, choose **Web application**
+> and enter `http://localhost:3000/callback` under **Authorized redirect URIs**. Click **Create**.
+> A window with a client ID ending in `.apps.googleusercontent.com` means it worked. Leave the
+> secret there; we need it in step 2. If you are asked to configure a consent screen first, stop
+> and tell me.
+> Send me the client ID, not the secret.
 
 ## Reporting
 
